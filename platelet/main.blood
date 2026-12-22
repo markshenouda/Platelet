@@ -1,0 +1,779 @@
+namespace platelet
+
+// Platelet — the floating kawaii blood-cell blob that fronts the local agent.
+//   A biconcave disc in cream-rose-crimson with a glossy highlight and a pale central pallor.
+//   idle: bobs and blinks at top-center.  Hold ⌥Space: push-to-talk → records, transcribes with
+//   Qwen3-ASR, then runs `pilot voice-run` (Qwen3.5-2B computer-use agent) and shows progress in a
+//   speech bubble. While the agent clicks, a soft virtual cursor glides to the target and the
+//   blob's eyes follow it.
+
+const BLOB_W: f32 = 54.0
+const BLOB_H: f32 = 48.0
+const DISC_RX: f32 = 25.0
+const DISC_RY: f32 = 21.0
+const DISC_SEGMENTS: u64 = 24u64
+const BUBBLE_W: f32 = 296.0
+const BUBBLE_H: f32 = 30.0
+const BUBBLE_GAP: f32 = 4.0
+const CUR_W: f32 = 44.0
+const CUR_H: f32 = 44.0
+const CORNER_RADIUS: f32 = 18.0
+const BUBBLE_RADIUS: f32 = 15.0
+const CURSOR_RADIUS: f32 = 22.0
+const TOP_GAP: f32 = 12.0
+const TICK_MS: i64 = 50i64
+const BOB_TICKS: u64 = 72u64
+const BOB_AMP: f32 = 1.6
+const BLINK_PERIOD: u64 = 64u64
+const BLINK_TICKS: u64 = 3u64
+const CUR_MOVE_TICKS: u64 = 8u64
+const PILOT_BIN: str = "/Users/markshenouda/Projects/blood/pilot/pilot"
+const VOICE_WAV: str = "/tmp/pilot-voice.wav"
+const BUBBLE_CAP: u64 = 46u64
+
+@derive(Copy, Eq)
+enum Win { Agent, Bubble, Cursor }
+
+@derive(Copy)
+enum Msg {
+    Placed { handle: u64, x: f32, y: f32, top: f32 }
+    BubblePlaced { handle: u64 }
+    CursorPlaced { handle: u64 }
+    Tick
+    Quit
+}
+
+@derive(Copy)
+struct State {
+    placed: bool = false
+    origin_x: f32 = 0.0
+    origin_y: f32 = 0.0
+    frame_top: f32 = 0.0
+    handle: u64 = 0
+    bubble_handle: u64 = 0
+    cursor_handle: u64 = 0
+    phase: u64 = 0
+    mode: u8 = 0u8
+    recording: bool = false
+    press_seen: u64 = 0u64
+    release_seen: u64 = 0u64
+    sticky: u64 = 0u64
+    bubble_len: u64 = 0u64
+    bubble_buf: [u8; 46] = [0u8; 46]
+    cursor_on: bool = false
+    cur_x: f32 = 0.0
+    cur_y: f32 = 0.0
+    cur_from_x: f32 = 0.0
+    cur_from_y: f32 = 0.0
+    cur_tgt_x: f32 = 0.0
+    cur_tgt_y: f32 = 0.0
+    cur_t: u64 = 0u64
+    cur_click: u64 = 0u64
+    look_x: f32 = 0.0
+    look_y: f32 = 0.0
+}
+
+fn rgb(hex: u32, alpha: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(hex, alpha) }
+
+/// Origin (Cocoa screen points, bottom-left) that centers the blob horizontally near the top
+/// of `visible`, the display's usable frame below the menu bar.
+fn top_center_origin(visible: ui.Rect) -> ui.app.Point {
+    ui.app.Point {
+        x: visible.x + (visible.w - BLOB_W) * 0.5
+        y: visible.y + visible.h - BLOB_H - TOP_GAP
+    }
+}
+
+/// Origin of the speech-bubble window: centered under the blob.
+fn bubble_origin(origin_x: f32, origin_y: f32) -> ui.app.Point {
+    ui.app.Point {
+        x: origin_x + BLOB_W * 0.5 - BUBBLE_W * 0.5
+        y: origin_y - BUBBLE_H - BUBBLE_GAP
+    }
+}
+
+/// Origin of the virtual cursor window for a top-left screen point (cx, cy).
+fn cursor_origin(cx: f32, cy: f32, frame_top: f32) -> ui.app.Point {
+    ui.app.Point {
+        x: cx - CUR_W * 0.5
+        y: frame_top - cy - CUR_H * 0.5
+    }
+}
+
+fn bob_ticks(mode: u8) -> u64 {
+    if mode == 1u8 || mode == 2u8 || mode == 3u8 { 36u64 } else { BOB_TICKS }
+}
+
+/// Vertical bob offset in points for animation `phase` (gentle sine, 0 at phase 0).
+fn bob_offset(phase: u64, mode: u8) -> f32 {
+    std.f32.sin(ui.motion.TAU * phase.to_f32() / bob_ticks(mode).to_f32()) * BOB_AMP
+}
+
+/// Whether the blob's eyes are mid-blink at animation `phase` (eyes open at phase 0).
+fn blinking(phase: u64) -> bool {
+    (phase % BLINK_PERIOD) + BLINK_TICKS >= BLINK_PERIOD
+}
+
+fn set_bubble(mut s: State, text: str) {
+    let maxn = BUBBLE_CAP - 4u64
+    let cut = if text.len() > maxn { text.floor_char_boundary(maxn) } else { text.len() }
+    let trunc = text.len() > maxn
+    if trunc {
+        for i in 0..cut {
+            let j = cut - 1u64 - i
+            if text.byte(j) == 32u8 {
+                cut = j
+                break
+            }
+        }
+    }
+    s.bubble_len = 0u64
+    for i in 0..cut {
+        s.bubble_buf[i] = text.byte(i)
+    }
+    s.bubble_len = cut
+    if trunc {
+        s.bubble_buf[cut] = 0xE2u8
+        s.bubble_buf[cut + 1u64] = 0x80u8
+        s.bubble_buf[cut + 2u64] = 0xA6u8
+        s.bubble_len = cut + 3u64
+    }
+}
+
+fn bubble_text(s: State) -> str {
+    if s.bubble_len == 0u64 { return "" }
+    let slice: [u8] = s.bubble_buf[0..s.bubble_len]
+    std.text.from_utf8_slice(slice) ?? ""
+}
+
+/// A 2% native glass layer hides the opaque window backing and rounds the window's corners,
+/// so only the Metal-drawn blob, bubble and cursor show over whatever is behind it.
+fn glass_knobs(radius: f32) -> ui.GlassKnobs {
+    ui.GlassKnobs {
+        glass_opacity: 0.02
+        frost_opacity: 0.0
+        tint_alpha: 0.0
+        corner_radius: radius
+        tint_rgb: 0u32
+        style: ui.GlassStyle.Regular
+        appearance: ui.GlassAppearance.Dark
+    }
+}
+
+fn apply_glass(handle: u64, radius: f32) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let one: [ui.GlassKnobs; 1] = [glass_knobs(radius)]
+    let _ = ui.WindowHost.set_glass(handle, one)
+}
+
+fn mode_for(state: str) -> u8 {
+    if state == "thinking" { 2u8 }
+    else if state == "acting" { 3u8 }
+    else if state == "done" { 4u8 }
+    else if state == "error" { 5u8 }
+    else { 0u8 }
+}
+
+fn start_recording(mut s: State) needs { pilot.Mac } {
+    if pilot.record_start() {
+        s.recording = true
+        s.mode = 1u8
+        s.sticky = 0u64
+        s.cursor_on = false
+        set_bubble(mut s, "listening… release to run")
+    } else {
+        s.mode = 5u8
+        s.sticky = 80u64
+        set_bubble(mut s, "microphone unavailable")
+    }
+}
+
+fn stop_and_run(mut s: State) needs { pilot.Mac } {
+    let _ = pilot.record_stop()
+    s.recording = false
+    let samples = pilot.record_samples()
+    let ok = if samples < 2400i64 { false } else { pilot.record_save(VOICE_WAV) }
+    s.mode = 2u8
+    s.sticky = 0u64
+    if samples < 2400i64 {
+        s.mode = 0u8
+        set_bubble(mut s, "")
+    } else if ok {
+        set_bubble(mut s, "transcribing…")
+        let pid = pilot.spawn(PILOT_BIN, "voice-run", VOICE_WAV)
+        if pid <= 0i32 {
+            s.mode = 5u8
+            s.sticky = 80u64
+            set_bubble(mut s, "could not start pilot")
+        }
+    } else {
+        s.mode = 5u8
+        s.sticky = 80u64
+        set_bubble(mut s, "could not save recording")
+    }
+}
+
+/// Advance the virtual cursor: glide toward a new target and make the blob's eyes look at it.
+fn track_cursor(mut s: State, st: pilot.Status) {
+    let want = st.state == "acting" && st.cx.is_some() && st.cy.is_some()
+    if want {
+        let cx = (st.cx ?? 0.0).to_f32()
+        let cy = (st.cy ?? 0.0).to_f32()
+        if !s.cursor_on {
+            s.cursor_on = true
+            s.cur_x = cx
+            s.cur_y = cy
+            s.cur_from_x = cx
+            s.cur_from_y = cy
+            s.cur_tgt_x = cx
+            s.cur_tgt_y = cy
+            s.cur_t = CUR_MOVE_TICKS
+            s.cur_click = 0u64
+        } else if std.f32.abs(cx - s.cur_tgt_x) > 0.5 || std.f32.abs(cy - s.cur_tgt_y) > 0.5 {
+            s.cur_from_x = s.cur_x
+            s.cur_from_y = s.cur_y
+            s.cur_tgt_x = cx
+            s.cur_tgt_y = cy
+            s.cur_t = 0u64
+            s.cur_click = 0u64
+        }
+    } else {
+        s.cursor_on = false
+    }
+    if s.cursor_on {
+        if s.cur_t < CUR_MOVE_TICKS {
+            s.cur_t += 1u64
+            let t = s.cur_t.to_f32() / CUR_MOVE_TICKS.to_f32()
+            let e = 1.0 - (1.0 - t) * (1.0 - t)
+            s.cur_x = s.cur_from_x + (s.cur_tgt_x - s.cur_from_x) * e
+            s.cur_y = s.cur_from_y + (s.cur_tgt_y - s.cur_from_y) * e
+        }
+        s.cur_click += 1u64
+        look_at(mut s, s.cur_x, s.cur_y)
+    } else {
+        s.look_x = 0.0
+        s.look_y = 0.0
+    }
+}
+
+/// Point the blob's eyes toward a top-left screen point (clamped to a small pupil offset).
+fn look_at(mut s: State, tx: f32, ty: f32) {
+    let bob = bob_offset(s.phase, s.mode)
+    let bcx = s.origin_x + BLOB_W * 0.5
+    let bcy = s.frame_top - (s.origin_y + bob + BLOB_H * 0.5)
+    let dx = tx - bcx
+    let dy = ty - bcy
+    let dist = std.f32.hypot(dx, dy) + 0.001
+    s.look_x = (dx / dist) * 1.9
+    s.look_y = (dy / dist) * 1.6
+}
+
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, pilot.Mac } {
+    match msg {
+        .Placed { handle, x, y, top } => {
+            s.placed = true
+            s.handle = handle
+            s.origin_x = x
+            s.origin_y = y
+            s.frame_top = top
+            apply_glass(handle, CORNER_RADIUS)
+        }
+        .BubblePlaced { handle } => {
+            s.bubble_handle = handle
+            apply_glass(handle, BUBBLE_RADIUS)
+        }
+        .CursorPlaced { handle } => {
+            s.cursor_handle = handle
+            apply_glass(handle, CURSOR_RADIUS)
+        }
+        .Tick => {
+            s.phase = (s.phase + 1u64) % 100000u64
+            let presses = pilot.hold_presses().to_u64()
+            let releases = pilot.hold_releases().to_u64()
+            if presses != s.press_seen {
+                s.press_seen = presses
+                if !s.recording {
+                    start_recording(mut s)
+                }
+            }
+            if releases != s.release_seen {
+                s.release_seen = releases
+                if s.recording {
+                    stop_and_run(mut s)
+                }
+            }
+            if s.recording {
+                return
+            }
+            if s.sticky > 0u64 {
+                s.sticky -= 1u64
+                s.cursor_on = false
+                s.look_x = 0.0
+                s.look_y = 0.0
+                if s.sticky == 0u64 {
+                    s.mode = 0u8
+                    set_bubble(mut s, "")
+                    pilot.write_status("idle", "", "")
+                }
+                return
+            }
+            let st = pilot.read_status()
+            let m = mode_for(st.state)
+            if m == 0u8 {
+                s.mode = 0u8
+                set_bubble(mut s, "")
+                s.cursor_on = false
+                s.look_x = 0.0
+                s.look_y = 0.0
+            } else if m == 4u8 || m == 5u8 {
+                s.mode = m
+                set_bubble(mut s, st.detail)
+                s.sticky = if m == 4u8 { 60u64 } else { 100u64 }
+                s.cursor_on = false
+                s.look_x = 0.0
+                s.look_y = 0.0
+            } else {
+                s.mode = m
+                set_bubble(mut s, st.detail)
+                track_cursor(mut s, st)
+            }
+            if s.placed && !s.cursor_on && (s.mode == 0u8 || s.mode == 2u8) {
+                look_at(mut s, pilot.mouse_x().to_f32(), pilot.mouse_y().to_f32())
+            }
+        }
+        .Quit => cmds.quit()
+    }
+}
+
+fn sparkle(mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x - size, y), ui.canvas.Pt.new(x + size, y), st)
+    c.line(ui.canvas.Pt.new(x, y - size), ui.canvas.Pt.new(x, y + size), st)
+}
+
+/// A point on the platelet disc at radial fraction `s` (0 = centre, 1 = rim) and angle `a`
+/// (canvas radians: 0 = right, +PI/2 = down).
+fn disc_pt(cx: f32, cy: f32, s: f32, a: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(cx + DISC_RX * s * std.f32.cos(a), cy + DISC_RY * s * std.f32.sin(a))
+}
+
+/// Radial palette of the biconcave disc: pale central pallor, rose body, crimson rim.
+fn disc_ring_ink(s: f32) -> ui.Color {
+    if s < 0.60 {
+        ui.Color.mix_srgb(rgb(0xFFD9DF), rgb(0xF77F94), s / 0.60)
+    } else if s < 0.85 {
+        ui.Color.mix_srgb(rgb(0xF77F94), rgb(0xDC3B5A), (s - 0.60) / 0.25)
+    } else {
+        ui.Color.mix_srgb(rgb(0xDC3B5A), rgb(0xB31636), (s - 0.85) / 0.15)
+    }
+}
+
+/// Light from the upper left: 1 at the top-left rim, 0 at the bottom-right rim.
+fn disc_light(a: f32) -> f32 {
+    std.f32.clamp(0.5 - 0.5 * (std.f32.sin(a) * 0.85 + std.f32.cos(a) * 0.25), 0.0, 1.0)
+}
+
+fn disc_ink(s: f32, lit: f32) -> ui.Color {
+    let base = disc_ring_ink(s)
+    if lit > 0.5 {
+        ui.Color.mix_srgb(base, rgb(0xFFEDF0), (lit - 0.5) * 0.7)
+    } else {
+        ui.Color.mix_srgb(base, rgb(0x6E0B22), (0.5 - lit) * 0.6)
+    }
+}
+
+/// The platelet body: a biconcave disc built from Gouraud-shaded triangle rings, a deep-crimson
+/// rim, a soft crease under the dimple, and a glossy highlight at the upper left.
+fn paint_body(mut c: ui.canvas.Ctx) {
+    let cx = BLOB_W * 0.5
+    let cy = BLOB_H * 0.5
+    let center = ui.canvas.Pt.new(cx, cy)
+    let center_ink = disc_ink(0.0, 0.72)
+    // interior edges are shared by two wedges: exact top-left coverage keeps them seam-free
+    // (TRI_SHARP_AB | TRI_SHARP_BC | TRI_SHARP_CA)
+    let sharp = 56u32
+    for i: u64 in 0..DISC_SEGMENTS {
+        let a0 = ui.motion.TAU * i.to_f32() / DISC_SEGMENTS.to_f32()
+        let a1 = ui.motion.TAU * (i + 1u64).to_f32() / DISC_SEGMENTS.to_f32()
+        // pallor → rose body
+        let p10 = disc_pt(cx, cy, 0.60, a0)
+        let p11 = disc_pt(cx, cy, 0.60, a1)
+        let i10 = disc_ink(0.60, disc_light(a0))
+        let i11 = disc_ink(0.60, disc_light(a1))
+        c.tri(center, p10, p11, center_ink, i10, i11, sharp)
+        // rose body → deep rose
+        let p20 = disc_pt(cx, cy, 0.85, a0)
+        let p21 = disc_pt(cx, cy, 0.85, a1)
+        let i20 = disc_ink(0.85, disc_light(a0))
+        let i21 = disc_ink(0.85, disc_light(a1))
+        c.tri(p10, p20, p21, i10, i20, i21, sharp)
+        c.tri(p10, p21, p11, i10, i21, i11, sharp)
+        // deep rose → crimson rim; the outer edge (BC) stays soft so the silhouette is anti-aliased
+        let p30 = disc_pt(cx, cy, 1.0, a0)
+        let p31 = disc_pt(cx, cy, 1.0, a1)
+        let i30 = disc_ink(1.0, disc_light(a0))
+        let i31 = disc_ink(1.0, disc_light(a1))
+        c.tri(p20, p30, p31, i20, i30, i31, 40u32)
+        c.tri(p20, p31, p21, i20, i31, i21, sharp)
+    }
+    // soft crease under the dimple so the face sits in a shallow dish
+    let crease = ui.canvas.StrokeStyle { width: 2.2, ink: rgb(0xB31636, 0.34), caps: ui.CAP_ROUND }
+    c.quad_bezier(ui.canvas.Pt.new(cx - 12.5, 32.4), ui.canvas.Pt.new(cx, 38.4), ui.canvas.Pt.new(cx + 12.5, 32.4), crease)
+    // deep-crimson rim as four cubic Béziers tracing the ellipse
+    let k = 0.5522848
+    let rim = ui.canvas.StrokeStyle { width: 1.8, ink: rgb(0x8F1029, 0.95), caps: ui.CAP_ROUND }
+    c.cubic_bezier(ui.canvas.Pt.new(cx + DISC_RX, cy), ui.canvas.Pt.new(cx + DISC_RX, cy + k * DISC_RY), ui.canvas.Pt.new(cx + k * DISC_RX, cy + DISC_RY), ui.canvas.Pt.new(cx, cy + DISC_RY), rim)
+    c.cubic_bezier(ui.canvas.Pt.new(cx, cy + DISC_RY), ui.canvas.Pt.new(cx - k * DISC_RX, cy + DISC_RY), ui.canvas.Pt.new(cx - DISC_RX, cy + k * DISC_RY), ui.canvas.Pt.new(cx - DISC_RX, cy), rim)
+    c.cubic_bezier(ui.canvas.Pt.new(cx - DISC_RX, cy), ui.canvas.Pt.new(cx - DISC_RX, cy - k * DISC_RY), ui.canvas.Pt.new(cx - k * DISC_RX, cy - DISC_RY), ui.canvas.Pt.new(cx, cy - DISC_RY), rim)
+    c.cubic_bezier(ui.canvas.Pt.new(cx, cy - DISC_RY), ui.canvas.Pt.new(cx + k * DISC_RX, cy - DISC_RY), ui.canvas.Pt.new(cx + DISC_RX, cy - k * DISC_RY), ui.canvas.Pt.new(cx + DISC_RX, cy), rim)
+    // glossy highlight arc and dot at the upper left
+    let gloss = ui.canvas.StrokeStyle { width: 2.4, ink: rgb(0xFFFFFF, 0.62), caps: ui.CAP_ROUND }
+    c.quad_bezier(ui.canvas.Pt.new(9.6, 15.6), ui.canvas.Pt.new(11.8, 10.2), ui.canvas.Pt.new(16.8, 8.7), gloss)
+    let glint = ui.canvas.StrokeStyle { width: 2.0, ink: rgb(0xFFFFFF, 0.52), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(20.6, 8.4), ui.canvas.Pt.new(20.8, 8.4), glint)
+}
+
+/// Canvas-drawn face whose expression follows the agent mode:
+/// 0 idle, 1 listening, 2 thinking, 3 acting, 4 done, 5 error. Eyes follow (look_x, look_y).
+fn paint_face(mut c: ui.canvas.Ctx, phase: u64, mode: u8, look_x: f32, look_y: f32) {
+    let cx = BLOB_W * 0.5
+    let eye_dx = 9.0
+    let ink = rgb(0x3A0B16)
+    let happy = mode == 4u8
+    let sad = mode == 5u8
+    let think = mode == 2u8
+    let eye_y = if think { 19.2 } else { 20.5 }
+    let lx = cx - eye_dx + look_x * 0.8
+    let rx = cx + eye_dx + look_x * 0.8
+    let ey = eye_y + look_y * 0.8
+    if happy {
+        let lid = ui.canvas.StrokeStyle { width: 1.8, ink: ink, caps: ui.CAP_ROUND }
+        c.quad_bezier(ui.canvas.Pt.new(lx - 3.2, ey + 1.6), ui.canvas.Pt.new(lx, ey - 2.2), ui.canvas.Pt.new(lx + 3.2, ey + 1.6), lid)
+        c.quad_bezier(ui.canvas.Pt.new(rx - 3.2, ey + 1.6), ui.canvas.Pt.new(rx, ey - 2.2), ui.canvas.Pt.new(rx + 3.2, ey + 1.6), lid)
+    } else if sad {
+        let lid = ui.canvas.StrokeStyle { width: 1.8, ink: ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(lx - 2.8, ey), ui.canvas.Pt.new(lx + 2.8, ey), lid)
+        c.line(ui.canvas.Pt.new(rx - 2.8, ey), ui.canvas.Pt.new(rx + 2.8, ey), lid)
+    } else if blinking(phase) && mode == 0u8 && !(std.f32.abs(look_x) > 0.2 || std.f32.abs(look_y) > 0.2) {
+        let lid = ui.canvas.StrokeStyle { width: 1.7, ink: ink, caps: ui.CAP_ROUND }
+        c.quad_bezier(ui.canvas.Pt.new(lx - 3.0, ey + 0.2), ui.canvas.Pt.new(lx, ey + 3.2), ui.canvas.Pt.new(lx + 3.0, ey + 0.2), lid)
+        c.quad_bezier(ui.canvas.Pt.new(rx - 3.0, ey + 0.2), ui.canvas.Pt.new(rx, ey + 3.2), ui.canvas.Pt.new(rx + 3.0, ey + 0.2), lid)
+    } else {
+        let eye_st = ui.canvas.StrokeStyle { width: 7.6, ink: ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(lx - 0.1, ey), ui.canvas.Pt.new(lx + 0.1, ey), eye_st)
+        c.line(ui.canvas.Pt.new(rx - 0.1, ey), ui.canvas.Pt.new(rx + 0.1, ey), eye_st)
+        let hi_st = ui.canvas.StrokeStyle { width: 2.1, ink: rgb(0xFFFFFF), caps: ui.CAP_ROUND }
+        let hy = if think { -1.1 } else { -1.8 }
+        c.line(ui.canvas.Pt.new(lx + 1.6, ey + hy), ui.canvas.Pt.new(lx + 1.8, ey + hy), hi_st)
+        c.line(ui.canvas.Pt.new(rx + 1.6, ey + hy), ui.canvas.Pt.new(rx + 1.8, ey + hy), hi_st)
+        let hi2_st = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0xFFFFFF, 0.7), caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(lx - 1.8, ey + 1.7), ui.canvas.Pt.new(lx - 1.6, ey + 1.7), hi2_st)
+        c.line(ui.canvas.Pt.new(rx - 1.8, ey + 1.7), ui.canvas.Pt.new(rx - 1.6, ey + 1.7), hi2_st)
+    }
+    let blush = ui.canvas.StrokeStyle { width: 5.8, ink: rgb(0xFFE1E6, 0.48), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(cx - 15.0, 29.6), ui.canvas.Pt.new(cx - 14.8, 29.6), blush)
+    c.line(ui.canvas.Pt.new(cx + 14.8, 29.6), ui.canvas.Pt.new(cx + 15.0, 29.6), blush)
+    let smile = ui.canvas.StrokeStyle { width: 1.6, ink: ink, caps: ui.CAP_ROUND }
+    if sad {
+        c.quad_bezier(ui.canvas.Pt.new(cx - 3.4, 31.2), ui.canvas.Pt.new(cx, 28.2), ui.canvas.Pt.new(cx + 3.4, 31.2), smile)
+    } else if happy {
+        c.quad_bezier(ui.canvas.Pt.new(cx - 4.6, 28.6), ui.canvas.Pt.new(cx, 33.6), ui.canvas.Pt.new(cx + 4.6, 28.6), smile)
+        // twinkling sparkles around the face when the task is done
+        let tw = 0.55 + 0.45 * std.f32.sin(phase.to_f32() * 0.45)
+        let sp = ui.canvas.StrokeStyle { width: 1.3, ink: rgb(0xFFE38A, tw), caps: ui.CAP_ROUND }
+        sparkle(mut c, 8.0, 10.0, 2.6, sp)
+        sparkle(mut c, 46.0, 8.0, 2.0, sp)
+        sparkle(mut c, 44.0, 37.0, 2.4, sp)
+    } else if mode == 1u8 || mode == 3u8 {
+        let r = if mode == 1u8 { 1.9 + 0.55 * std.f32.sin(phase.to_f32() * 0.55) } else { 2.0 }
+        let mouth = ui.canvas.StrokeStyle { width: r * 2.0, ink: ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(cx, 29.8), ui.canvas.Pt.new(cx + 0.05, 29.8), mouth)
+        if mode == 1u8 {
+            // little sound-wave arcs on both sides while listening
+            let wob = 0.75 + 0.25 * std.f32.sin(phase.to_f32() * 0.5)
+            let wave = ui.canvas.StrokeStyle { width: 1.4, ink: rgb(0xFFF1D6, wob), caps: ui.CAP_ROUND }
+            c.arc(ui.canvas.Pt.new(5.0, 24.0), 4.0, -0.7, 0.7, wave)
+            c.arc(ui.canvas.Pt.new(BLOB_W - 5.0, 24.0), 4.0, ui.motion.TAU - 0.7, ui.motion.TAU + 0.7, wave)
+        }
+    } else if think {
+        c.line(ui.canvas.Pt.new(cx - 2.4, 30.0), ui.canvas.Pt.new(cx + 2.4, 30.0), smile)
+    } else {
+        c.quad_bezier(ui.canvas.Pt.new(cx - 4.0, 28.8), ui.canvas.Pt.new(cx, 32.8), ui.canvas.Pt.new(cx + 4.0, 28.8), smile)
+    }
+}
+
+fn draw_blob(mut v: ui.View<Msg>, phase: u64, mode: u8, look_x: f32, look_y: f32) {
+    let bare = v.style(ui.Style {})
+    v.stack("blob", ui.Box { w: .Fixed(BLOB_W), h: .Fixed(BLOB_H), align: .Center, justify: .Center, style: bare }) { mut v =>
+        v.canvas("features", ui.Size { w: BLOB_W, h: BLOB_H }, |mut c, _| {
+            paint_body(mut c)
+            paint_face(mut c, phase, mode, look_x, look_y)
+        })
+    }
+}
+
+/// Virtual cursor: a warm-white dot with a maroon rim, a rose halo, and a ripple on each new target.
+fn paint_cursor(mut c: ui.canvas.Ctx, click: u64) {
+    let cx = CUR_W * 0.5
+    let cy = CUR_H * 0.5
+    if click < 14u64 {
+        let t = click.to_f32() / 14.0
+        let r = 6.0 + 12.0 * t
+        let ring = ui.canvas.StrokeStyle { width: 2.2, ink: rgb(0xFF8FA0, 0.8 * (1.0 - t)), caps: ui.CAP_ROUND }
+        c.arc(ui.canvas.Pt.new(cx, cy), r, 0.0, ui.motion.TAU, ring)
+    }
+    let halo = ui.canvas.StrokeStyle { width: 18.0, ink: rgb(0xFF7A93, 0.24), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx + 0.05, cy), halo)
+    let core = ui.canvas.StrokeStyle { width: 11.0, ink: rgb(0xFFF6F7), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx + 0.05, cy), core)
+    let rim = ui.canvas.StrokeStyle { width: 1.8, ink: rgb(0x3A0B16, 0.92), caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(cx, cy), 5.6, 0.0, ui.motion.TAU, rim)
+    let dot = ui.canvas.StrokeStyle { width: 3.4, ink: rgb(0x3A0B16), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx + 0.05, cy), dot)
+}
+
+fn draw(w: Win, s: State, mut v: ui.View<Msg>) {
+    match w {
+        .Agent => {
+            v.stack("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .Quit)
+                draw_blob(mut v, s.phase, s.mode, s.look_x, s.look_y)
+            }
+        }
+        .Bubble => {
+            let txt = bubble_text(s)
+            if txt.len() > 0u64 {
+                let bubble = v.style(ui.Style {
+                    radius: BUBBLE_RADIUS
+                    bg: .Some(rgb(0x2A1018))
+                    border_w: 1.0
+                    border: .Some(rgb(0xFFB3C0, 0.28))
+                })
+                let tstyle = v.style(ui.Style {
+                    color: .Some(rgb(0xFFF4F6))
+                    font: ui.Font { size_pt: 11.5, align: .Center }
+                })
+                v.stack("root", ui.Box { w: .Fill, h: .Fill, style: bubble }) { mut v =>
+                    v.key(.Escape, ui.Mods {}, .Quit)
+                    v.col("bubble_slot", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("bubble_text", txt, tstyle)
+                    }
+                }
+            }
+        }
+        .Cursor => {
+            v.stack("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.canvas("cursor", ui.Size { w: CUR_W, h: CUR_H }, |mut c, _| { paint_cursor(mut c, s.cur_click) })
+            }
+        }
+    }
+}
+
+priv fn draw_agent(s: State, mut v: ui.View<Msg>) { draw(.Agent, s, mut v) }
+
+priv fn on_agent(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { ui.WindowHost, pilot.Mac } {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+// ── App shell ───────────────────────────────────────────────────────
+
+fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    let origin = if s.placed {
+        Option<ui.app.Point>.Some { value: ui.app.Point { x: s.origin_x, y: s.origin_y + bob_offset(s.phase, s.mode) } }
+    } else {
+        Option<ui.app.Point>.None
+    }
+    sh.window_with(.Agent, "Platelet", ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size { w: BLOB_W, h: BLOB_H }
+            origin
+            focus: ui.PanelFocus.NoKey
+            close: ui.app.ClosePolicy.Hide
+            visible: s.placed
+        }
+        capacity: 128u64
+    })
+    let b_origin = if s.placed {
+        let b = bubble_origin(s.origin_x, s.origin_y)
+        Option<ui.app.Point>.Some { value: b }
+    } else {
+        Option<ui.app.Point>.None
+    }
+    sh.window_with(.Bubble, "Platelet Bubble", ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size { w: BUBBLE_W, h: BUBBLE_H }
+            origin: b_origin
+            focus: ui.PanelFocus.NoKey
+            close: ui.app.ClosePolicy.Hide
+            visible: s.placed && s.bubble_len > 0u64
+        }
+        capacity: 64u64
+    })
+    let c_origin = if s.placed && s.cursor_on {
+        Option<ui.app.Point>.Some { value: cursor_origin(s.cur_x, s.cur_y, s.frame_top) }
+    } else {
+        Option<ui.app.Point>.None
+    }
+    sh.window_with(.Cursor, "Platelet Cursor", ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size { w: CUR_W, h: CUR_H }
+            origin: c_origin
+            focus: ui.PanelFocus.NoKey
+            ignores_mouse: true
+            close: ui.app.ClosePolicy.Hide
+            visible: s.placed && s.cursor_on
+        }
+        capacity: 32u64
+    })
+    sh.on_close(.Quit)
+    sh.every("tick", std.time.millis(TICK_MS), .Tick)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, pilot.Mac } {
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        let _ = pilot.hold_init()
+        let s = State {}
+        r.wake_now()
+        while r.next(mut s, shell, draw, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } }) {
+            if !s.placed && r.is_open(.Agent) {
+                let dm = Option<ui.DisplayMetrics>.None
+                let _ = r.with_window(.Agent, |mut sh| { dm = sh.window_display() })
+                if dm is .Some { value: m } {
+                    let p = top_center_origin(m.visible_rect())
+                    let fr = m.frame_rect()
+                    let h = r.window_handle(.Agent)
+                    let _ = r.send(mut s, .Agent, .Placed { handle: h, x: p.x, y: p.y, top: fr.y + fr.h }, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+                }
+            }
+            if s.placed && s.bubble_handle == 0u64 && r.is_open(.Bubble) {
+                let bh = r.window_handle(.Bubble)
+                let _ = r.send(mut s, .Agent, .BubblePlaced { handle: bh }, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+            }
+            if s.placed && s.cursor_handle == 0u64 && r.is_open(.Cursor) {
+                let ch = r.window_handle(.Cursor)
+                let _ = r.send(mut s, .Agent, .CursorPlaced { handle: ch }, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+            }
+        }
+        0u8
+    }
+}
+
+// ── Tests ───────────────────────────────────────────────────────────
+
+test "top-center origin centers the blob and bubble origin sits below it" {
+    let vis = ui.Rect.new(0.0, 0.0, 1470.0, 923.0)
+    let p = top_center_origin(vis)
+    assert p.x == (1470.0 - BLOB_W) * 0.5
+    assert p.y == 923.0 - BLOB_H - TOP_GAP
+    let b = bubble_origin(p.x, p.y)
+    assert b.x == p.x + BLOB_W * 0.5 - BUBBLE_W * 0.5
+    assert b.y == p.y - BUBBLE_H - BUBBLE_GAP
+    let c = cursor_origin(700.0, 400.0, 956.0)
+    assert c.x == 700.0 - CUR_W * 0.5
+    assert c.y == 956.0 - 400.0 - CUR_H * 0.5
+}
+
+test "blob bobs smoothly and blinks briefly once per period" {
+    let near = std.f32.abs(bob_offset(0u64, 0u8)) < 0.001
+    assert near
+    assert std.f32.abs(bob_offset(BOB_TICKS / 4u64, 0u8) - BOB_AMP) < 0.001
+    assert std.f32.abs(bob_offset(BOB_TICKS / 2u64, 0u8)) < 0.001
+    assert !blinking(0u64)
+    assert !blinking(BLINK_PERIOD - BLINK_TICKS - 1u64)
+    assert blinking(BLINK_PERIOD - BLINK_TICKS)
+    assert !blinking(BLINK_PERIOD)
+}
+
+test "platelet disc fits the window and fills its canvas" {
+    let cx = BLOB_W * 0.5
+    let cy = BLOB_H * 0.5
+    for i: u64 in 0..DISC_SEGMENTS {
+        let a = ui.motion.TAU * i.to_f32() / DISC_SEGMENTS.to_f32()
+        let p = disc_pt(cx, cy, 1.0, a)
+        assert p.x >= 0.0 && p.x <= BLOB_W
+        assert p.y >= 0.0 && p.y <= BLOB_H
+        let lit = disc_light(a)
+        assert lit >= 0.0 && lit <= 1.0
+    }
+    // centre pallor is lighter than the crimson rim on every channel
+    let center = disc_ring_ink(0.0)
+    let rim = disc_ring_ink(1.0)
+    assert center.r > rim.r && center.g > rim.g && center.b > rim.b
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, BLOB_W, BLOB_H), 0u64)
+    paint_body(mut c)
+    assert ui.canvas.Ctx.tri_len(c) == DISC_SEGMENTS * 5u64
+    // crease + four rim Béziers (split into quadratics) + gloss + glint
+    assert ui.canvas.Ctx.len(c) >= 7u64 && ui.canvas.Ctx.len(c) <= ui.canvas.CTX_STROKES
+}
+
+test "bubble copies at most its capacity and modes map from agent states" {
+    provide { ui.WindowHost, pilot.Mac } {
+        let s = State {}
+        set_bubble(mut s, "hello")
+        assert bubble_text(s) == "hello"
+        assert mode_for("thinking") == 2u8
+        assert mode_for("acting") == 3u8
+        assert mode_for("done") == 4u8
+        assert mode_for("error") == 5u8
+        assert mode_for("idle") == 0u8
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Tick, mut cmds)
+        assert s.phase == 1u64
+    }
+}
+
+test "virtual cursor glides to the target and eyes look at it" {
+    let s = State { placed: true, origin_x: 708.0, origin_y: 863.0, frame_top: 956.0 }
+    let st = pilot.Status { state: "acting", detail: "click", task: "t", cx: Option<f64>.Some { value: 400.0 }, cy: Option<f64>.Some { value: 300.0 } }
+    track_cursor(mut s, st)
+    assert s.cursor_on
+    assert s.cur_tgt_x == 400.0 && s.cur_tgt_y == 300.0
+    // cursor is left of and below the blob → eyes look left and down
+    assert s.look_x < 0.0 && s.look_y > 0.0
+    // next target animates from the current position
+    let st2 = pilot.Status { state: "acting", detail: "click", task: "t", cx: Option<f64>.Some { value: 900.0 }, cy: Option<f64>.Some { value: 200.0 } }
+    track_cursor(mut s, st2)
+    assert s.cur_t == 1u64
+    assert s.cur_x > 400.0 && s.cur_x < 900.0
+    for _i in 0..8u64 { track_cursor(mut s, st2) }
+    assert s.cur_x == 900.0
+    assert s.look_x > 0.0
+    let idle = pilot.Status { state: "idle", detail: "", task: "", cx: Option<f64>.None, cy: Option<f64>.None }
+    track_cursor(mut s, idle)
+    assert !s.cursor_on
+    assert s.look_x == 0.0 && s.look_y == 0.0
+}
+
+test "escape quits from the platelet scene" {
+    provide { ui.WindowHost, pilot.Mac } {
+        let s = State {}
+        let w = ui.Scene.open<Msg>(64, BLOB_W, BLOB_H)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_agent)
+        w.input_with(mut s, .Key { key: .Escape }, draw_agent, on_agent)
+        assert w.quit
+    }
+}
+
+test "headless runner opens blob, bubble and cursor panels, places them, and quits" {
+    provide { ui.WindowHost, pilot.Mac } {
+        let r = ui.app.Runner.open_headless<Win, Msg>(.Scale1x)
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0u64)
+        let s = State {}
+        let cont = r.next(mut s, shell, draw, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+        assert cont && r.is_open(.Agent)
+        let info = r.window(.Agent)
+        assert info is .Some { value: a } && a.w == BLOB_W && a.h == BLOB_H
+        assert r.send(mut s, .Agent, .Placed { handle: 0u64, x: 708.0, y: 863.0, top: 956.0 }, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+        r.wake_now()
+        assert r.next(mut s, shell, draw, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+        assert s.placed && s.origin_x == 708.0 && s.origin_y == 863.0 && s.frame_top == 956.0
+        assert r.send(mut s, .Agent, .Quit, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+        r.wake_now()
+        assert !r.next(mut s, shell, draw, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+    }
+}

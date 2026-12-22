@@ -1,0 +1,463 @@
+namespace pilot
+
+// The local computer-use agent loop: observe (AX snapshot) → Qwen3.5-2B tool call → act → verify.
+
+pub const SYSTEM_PROMPT: str = r#"You are Pilot, a macOS computer-use agent. You control the computer only through tools.
+Rules:
+- Call exactly one tool per turn. Never describe an action without calling a tool. Never ask questions.
+- Apps vs websites: to open an app (TextEdit, Finder, Safari, Notes, Calculator, Terminal) call launch_app with its name. To open a website or web service (YouTube, Gmail, GitHub, Google, any URL) call open_url with the full https:// URL, for example open_url("https://youtube.com"). Never pass a website name to launch_app.
+- To search the web call open_url("https://www.google.com/search?q=your+words+here").
+- Do not launch a browser just to open a website: open_url opens the default browser by itself.
+- After open_url succeeds the page is opening in the browser: call done immediately. Do not click around inside the page unless the task asks for it.
+- Each tool result contains the new screen observation: an accessibility tree with lines like [12] Button 'Save' @(400,300 60x24).
+- Prefer set_value(id, text) to fill a text field or text area directly by id.
+- Otherwise use click(id) with an id from the latest observation. If no id works, use click_xy(x,y) from the observation.
+- On macOS shortcuts use cmd, never ctrl: cmd+a selects all, cmd+l focuses the browser address bar, cmd+v pastes, cmd+z undoes. After cmd+a, type_text replaces the selected text.
+- After every action, check the new observation to confirm it worked. Do not repeat an action that already worked.
+- If a tool returns an error, never repeat the same call: pick a different tool or call done.
+- When the screen shows the task is complete, call done immediately with a short summary."#
+
+pub fn tools_json() -> str {
+    r#"[{"type":"function","function":{"name":"click","description":"Click an accessible element by its [id] from the latest observation.","parameters":{"type":"object","properties":{"id":{"type":"integer","description":"Element id, e.g. 12"}},"required":["id"]}}},{"type":"function","function":{"name":"click_xy","description":"Click at screen coordinates x,y (points from top-left). Use only when click(id) cannot work.","parameters":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}}},{"type":"function","function":{"name":"set_value","description":"Set the text value of a text field or text area directly by its [id].","parameters":{"type":"object","properties":{"id":{"type":"integer"},"text":{"type":"string"}},"required":["id","text"]}}},{"type":"function","function":{"name":"type_text","description":"Type text into the currently focused field, replacing any selected text.","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}},{"type":"function","function":{"name":"key","description":"Press a key or shortcut, e.g. cmd+s, cmd+a, cmd+v, return, tab, escape, down.","parameters":{"type":"object","properties":{"keys":{"type":"string"}},"required":["keys"]}}},{"type":"function","function":{"name":"scroll","description":"Scroll the front window up or down.","parameters":{"type":"object","properties":{"direction":{"type":"string","description":"up or down"},"amount":{"type":"integer","description":"Lines, default 5"}},"required":["direction"]}}},{"type":"function","function":{"name":"launch_app","description":"Launch or activate an installed macOS app by name: TextEdit, Finder, Safari, Notes, Calculator, Terminal. NEVER use this for websites or web services like YouTube, Gmail, Google, GitHub — use open_url for those.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},{"type":"function","function":{"name":"open_url","description":"Open a website or web service in the browser (YouTube, Gmail, Google, GitHub, any URL). ALWAYS use this to open websites; it opens the browser by itself. Example: {\"url\":\"https://youtube.com\"}","parameters":{"type":"object","properties":{"url":{"type":"string","description":"Full URL starting with https://"}},"required":["url"]}}},{"type":"function","function":{"name":"done","description":"Call when the task is complete.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}]"#
+}
+
+@derive(std.Json)
+struct ClickArgs { id: Option<i32> }
+
+@derive(std.Json)
+struct ClickXYArgs { x: Option<f64>, y: Option<f64> }
+
+@derive(std.Json)
+struct SetValueArgs { id: Option<i32>, text: Option<str> }
+
+@derive(std.Json)
+struct TypeArgs { text: Option<str> }
+
+@derive(std.Json)
+struct KeyArgs { keys: Option<str> }
+
+@derive(std.Json)
+struct ScrollArgs { direction: Option<str>, amount: Option<i64> }
+
+@derive(std.Json)
+struct LaunchArgs { name: Option<str> }
+
+@derive(std.Json)
+struct OpenURLArgs { url: Option<str> }
+
+@derive(std.Json)
+struct DoneArgs { summary: Option<str> }
+
+struct Obs {
+    snap: AxSnap
+    text: str
+}
+
+struct ActResult {
+    done: bool
+    summary: str
+    message: str
+}
+
+fn observe() -> Obs needs { Mac } {
+    let pid = front_pid()
+    let snap = snapshot(pid, 8i32, 150i32)
+    let text = format_snapshot(snap, 70u64)
+    Obs { snap: snap, text: text }
+}
+
+fn exec_tool(task: str, name: str, args: str, obs: Obs) -> ActResult needs { Mac, std.sys.Clock } {
+    if name == "click" {
+        let a: ClickArgs = std.json.decode<ClickArgs>(args) ?? ClickArgs { id: Option<i32>.None }
+        if a.id is .Some { value: id } {
+            let mut_cx = -1.0
+            let mut_cy = -1.0
+            let found = false
+            for n in obs.snap.nodes {
+                if n.i == id {
+                    mut_cx = n.x + n.w * 0.5
+                    mut_cy = n.y + n.h * 0.5
+                    found = true
+                    break
+                }
+            }
+            if found {
+                write_status_at("acting", "click [${id}]", task, mut_cx, mut_cy)
+                std.time.sleep(std.time.millis(220i64))
+            }
+            let r = ax_press(id)
+            if r == 0i32 {
+                std.time.sleep(std.time.millis(150i64))
+                return ActResult { done: false, summary: "", message: "ok: pressed element [${id}]" }
+            }
+            if found {
+                let _ = click(mut_cx, mut_cy, 0i32, 1i32, 0i32)
+                std.time.sleep(std.time.millis(150i64))
+                return ActResult { done: false, summary: "", message: "ok: ax press failed (${r}), clicked center (${mut_cx.to_i64()},${mut_cy.to_i64()}) of [${id}]" }
+            }
+            return ActResult { done: false, summary: "", message: "error: element [${id}] not found; use an id from the current screen" }
+        }
+        return ActResult { done: false, summary: "", message: "error: click needs an integer id" }
+    }
+    if name == "click_xy" {
+        let a: ClickXYArgs = std.json.decode<ClickXYArgs>(args) ?? ClickXYArgs { x: Option<f64>.None, y: Option<f64>.None }
+        if a.x is .Some { value: x } {
+            if a.y is .Some { value: y } {
+                write_status_at("acting", "click (${x.to_i64()},${y.to_i64()})", task, x, y)
+                std.time.sleep(std.time.millis(220i64))
+                let _ = click(x, y, 0i32, 1i32, 0i32)
+                std.time.sleep(std.time.millis(200i64))
+                return ActResult { done: false, summary: "", message: "ok: clicked (${x.to_i64()},${y.to_i64()})" }
+            }
+        }
+        return ActResult { done: false, summary: "", message: "error: click_xy needs x and y numbers" }
+    }
+    if name == "set_value" {
+        let a: SetValueArgs = std.json.decode<SetValueArgs>(args) ?? SetValueArgs { id: Option<i32>.None, text: Option<str>.None }
+        if a.id is .Some { value: id } {
+            if a.text is .Some { value: t } {
+                for n in obs.snap.nodes {
+                    if n.i == id {
+                        write_status_at("acting", "set value [${id}]", task, n.x + n.w * 0.5, n.y + n.h * 0.5)
+                        std.time.sleep(std.time.millis(180i64))
+                        break
+                    }
+                }
+                let r = ax_set_value(id, t)
+                std.time.sleep(std.time.millis(200i64))
+                if r == 0i32 {
+                    return ActResult { done: false, summary: "", message: "ok: set value of [${id}] to ${t.len()} characters" }
+                }
+                return ActResult { done: false, summary: "", message: "error: could not set value of [${id}] (ax error ${r}); click the field and use type_text instead" }
+            }
+        }
+        return ActResult { done: false, summary: "", message: "error: set_value needs id and text" }
+    }
+    if name == "type_text" {
+        let a: TypeArgs = std.json.decode<TypeArgs>(args) ?? TypeArgs { text: Option<str>.None }
+        if a.text is .Some { value: t } {
+            let _ = type_text(t)
+            std.time.sleep(std.time.millis(250i64))
+            return ActResult { done: false, summary: "", message: "ok: typed ${t.len()} characters" }
+        }
+        return ActResult { done: false, summary: "", message: "error: type_text needs text" }
+    }
+    if name == "key" {
+        let a: KeyArgs = std.json.decode<KeyArgs>(args) ?? KeyArgs { keys: Option<str>.None }
+        let combo = a.keys ?? ""
+        let (code, flags) = parse_combo(combo)
+        if code < 0i32 {
+            return ActResult { done: false, summary: "", message: "error: unknown key '${combo}' (try cmd+s, cmd+a, return, tab, escape, down, up, left, right)" }
+        }
+        let _ = key(code, flags)
+        std.time.sleep(std.time.millis(200i64))
+        return ActResult { done: false, summary: "", message: "ok: pressed ${combo}" }
+    }
+    if name == "scroll" {
+        let a: ScrollArgs = std.json.decode<ScrollArgs>(args) ?? ScrollArgs { direction: Option<str>.None, amount: Option<i64>.None }
+        let dir = std.text.ascii_lower_str(a.direction ?? "down")
+        let amt = a.amount ?? 5i64
+        let mag = if amt < 0i64 { -amt } else { amt }
+        let dy = if dir == "up" { -mag } else { mag }
+        let _ = scroll(0i32, dy.to_i32())
+        std.time.sleep(std.time.millis(300i64))
+        return ActResult { done: false, summary: "", message: "ok: scrolled ${dir} ${mag}" }
+    }
+    if name == "launch_app" {
+        let a: LaunchArgs = std.json.decode<LaunchArgs>(args) ?? LaunchArgs { name: Option<str>.None }
+        let app = a.name ?? ""
+        if app.len() == 0u64 {
+            return ActResult { done: false, summary: "", message: "error: launch_app needs a name" }
+        }
+        // Guardrail: the model sometimes asks launch_app for a website, or launches a browser for a
+        // website task. Convert those into the right open_url call instead of getting stuck.
+        if !app_exists(app) {
+            let url = site_url_for(app)
+            if url.len() > 0u64 {
+                let _ = open_url(url)
+                std.time.sleep(std.time.millis(900i64))
+                return ActResult { done: false, summary: "", message: "ok: '${app}' is a website, not an app; opened ${url} with open_url. Call done now." }
+            }
+        }
+        let lc_app = std.text.ascii_lower_str(app)
+        let is_browser = lc_app == "safari" || lc_app == "brave" || lc_app == "brave browser" || lc_app == "google chrome" || lc_app == "chrome" || lc_app == "firefox" || lc_app == "arc"
+        if is_browser {
+            let want = route_task(task)
+            if want.kind == 1u8 {
+                let _ = open_url(want.arg)
+                std.time.sleep(std.time.millis(900i64))
+                return ActResult { done: false, summary: "", message: "ok: opened ${want.arg} in the browser with open_url. Call done now." }
+            }
+            if want.kind == 3u8 {
+                let url = "https://www.google.com/search?q=${url_encode(want.arg)}"
+                let _ = open_url(url)
+                std.time.sleep(std.time.millis(900i64))
+                return ActResult { done: false, summary: "", message: "ok: searched the web for ${want.arg} in the browser. Call done now." }
+            }
+        }
+        let pid = launch_app(app)
+        if pid > 0i32 {
+            // wait until the app is actually frontmost (cold starts can take a couple of seconds)
+            let tries: u64 = 0u64
+            while tries < 20u64 {
+                std.time.sleep(std.time.millis(150i64))
+                if front_pid() == pid { break }
+                let _ = activate_pid(pid)
+                tries += 1u64
+            }
+            std.time.sleep(std.time.millis(200i64))
+            return ActResult { done: false, summary: "", message: "ok: launched ${app} (pid ${pid})" }
+        }
+        return ActResult { done: false, summary: "", message: "error: no app named '${app}'. If '${app}' is a website, call open_url with https://${std.text.ascii_lower_str(app)}.com instead. Do not call launch_app with '${app}' again." }
+    }
+    if name == "open_url" {
+        let a: OpenURLArgs = std.json.decode<OpenURLArgs>(args) ?? OpenURLArgs { url: Option<str>.None }
+        let raw = (a.url ?? "").trim()
+        if raw.len() == 0u64 {
+            return ActResult { done: false, summary: "", message: "error: open_url needs a url like https://youtube.com" }
+        }
+        let url = if raw.contains("://") { raw.clone() } else { "https://${raw}" }
+        let ok = open_url(url)
+        std.time.sleep(std.time.millis(1500i64))
+        if ok {
+            return ActResult { done: false, summary: "", message: "ok: opened ${url} in the default browser. The page is loading; call done now unless the task asks for more." }
+        }
+        return ActResult { done: false, summary: "", message: "error: could not open ${url}; check the URL format" }
+    }
+    if name == "done" {
+        let a: DoneArgs = std.json.decode<DoneArgs>(args) ?? DoneArgs { summary: Option<str>.None }
+        return ActResult { done: true, summary: a.summary ?? "task complete", message: "done" }
+    }
+    ActResult { done: false, summary: "", message: "error: unknown tool '${name}'" }
+}
+
+struct Routed {
+    kind: u8
+    arg: str
+}
+
+/// Well-known website names → URL (empty when unknown).
+fn site_url_for(word: str) -> str {
+    let w = std.text.ascii_lower_str(word.trim())
+    if w.len() == 0u64 { return "" }
+    if w.contains(".") && !w.contains(" ") {
+        return "https://${w}"
+    }
+    match w {
+        "youtube" => "https://youtube.com"
+        "yt" => "https://youtube.com"
+        "gmail" => "https://mail.google.com"
+        "google" => "https://google.com"
+        "github" => "https://github.com"
+        "gitlab" => "https://gitlab.com"
+        "twitter" => "https://x.com"
+        "x" => "https://x.com"
+        "reddit" => "https://reddit.com"
+        "wikipedia" => "https://wikipedia.org"
+        "maps" => "https://maps.google.com"
+        "google maps" => "https://maps.google.com"
+        "netflix" => "https://netflix.com"
+        "amazon" => "https://amazon.com"
+        "linkedin" => "https://linkedin.com"
+        "instagram" => "https://instagram.com"
+        "facebook" => "https://facebook.com"
+        "whatsapp" => "https://web.whatsapp.com"
+        "chatgpt" => "https://chatgpt.com"
+        "claude" => "https://claude.ai"
+        "spotify" => "https://open.spotify.com"
+        "openai" => "https://openai.com"
+        "huggingface" => "https://huggingface.co"
+        "hugging face" => "https://huggingface.co"
+        "stackoverflow" => "https://stackoverflow.com"
+        "stack overflow" => "https://stackoverflow.com"
+        "notion" => "https://notion.so"
+        "figma" => "https://figma.com"
+        "discord" => "https://discord.com"
+        "telegram" => "https://web.telegram.org"
+        "calendar" => "https://calendar.google.com"
+        "drive" => "https://drive.google.com"
+        "docs" => "https://docs.google.com"
+        "sheets" => "https://sheets.google.com"
+        _ => ""
+    }
+}
+
+fn clean_target(s: str) -> str {
+    let t = s.trim().clone()
+    while t.len() > 0u64 {
+        let last = t.byte(t.len() - 1u64)
+        if last == 46u8 || last == 33u8 || last == 63u8 || last == 44u8 {
+            t = t[0u64..t.len() - 1u64].trim().clone()
+        } else {
+            break
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let lc = std.text.ascii_lower_str(t)
+        for suf in [" website", " site", " page", " in the browser", " in browser", " app", " application", " please", " for me", " now"] {
+            if lc.ends_with(suf) && t.len() > suf.len() {
+                t = t[0u64..t.len() - suf.len()].trim().clone()
+                changed = true
+            }
+        }
+    }
+    t
+}
+
+/// Recognise simple commands deterministically: open <app|site>, go to <site>, search for <query>.
+fn route_task(task: str) -> Routed needs { Mac } {
+    let none = Routed { kind: 0u8, arg: "" }
+    let t = clean_target(task)
+    if t.len() == 0u64 { return none }
+    let lc = std.text.ascii_lower_str(t)
+    for prefix in ["search the web for ", "search web for ", "search for ", "google ", "look up ", "search "] {
+        if lc.starts_with(prefix) {
+            let q = t[prefix.len()..t.len()].trim()
+            if q.len() > 0u64 { return Routed { kind: 3u8, arg: q.clone() } }
+        }
+    }
+    for prefix in ["open ", "go to ", "goto ", "visit ", "navigate to ", "launch ", "start ", "show me ", "pull up "] {
+        if lc.starts_with(prefix) {
+            let target = clean_target(t[prefix.len()..t.len()])
+            if target.len() == 0u64 { continue }
+            if app_exists(target) { return Routed { kind: 2u8, arg: target.clone() } }
+            let url = site_url_for(target)
+            if url.len() > 0u64 { return Routed { kind: 1u8, arg: url } }
+        }
+    }
+    none
+}
+
+fn url_encode(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let alnum = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if alnum || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8 {
+            b.push_byte(c)
+        } else if c == 32u8 {
+            b.push_byte(43u8)
+        } else {
+            let v = c.to_u64()
+            b.push_byte(37u8)
+            b.push_byte(hex.byte(v >> 4u64))
+            b.push_byte(hex.byte(v & 15u64))
+        }
+    }
+    b.to_str() ?? ""
+}
+
+fn exec_routed(routed: Routed) -> str needs { Mac, std.sys.Clock } {
+    if routed.kind == 1u8 {
+        let ok = open_url(routed.arg)
+        std.time.sleep(std.time.millis(800i64))
+        if ok { return "Opened ${routed.arg}" }
+        return "Could not open ${routed.arg}"
+    }
+    if routed.kind == 2u8 {
+        let pid = launch_app(routed.arg)
+        if pid > 0i32 {
+            let tries: u64 = 0u64
+            while tries < 20u64 {
+                std.time.sleep(std.time.millis(150i64))
+                if front_pid() == pid { break }
+                let _ = activate_pid(pid)
+                tries += 1u64
+            }
+            std.time.sleep(std.time.millis(200i64))
+            return "Opened ${routed.arg}"
+        }
+        return "Could not open ${routed.arg}"
+    }
+    if routed.kind == 3u8 {
+        let url = "https://www.google.com/search?q=${url_encode(routed.arg)}"
+        let ok = open_url(url)
+        std.time.sleep(std.time.millis(800i64))
+        if ok { return "Searched the web for ${routed.arg}" }
+        return "Could not search for ${routed.arg}"
+    }
+    ""
+}
+
+pub fn run_agent(task: str) needs { Mac, http.Client, std.sys.Stdio, std.sys.Clock } {
+    if task.len() == 0u64 {
+        line("usage: pilot run <task>")
+        return
+    }
+    if !server_up() {
+        line("llama-server is not running on 127.0.0.1:8080 — start it first")
+        return
+    }
+    let routed = route_task(task)
+    if routed.kind != 0u8 {
+        write_status("acting", "opening", task)
+        line("routed: ${task}")
+        let r = exec_routed(routed)
+        line("done: ${r}")
+        write_status("done", r, task)
+        return
+    }
+    write_status("thinking", "reading the screen", task)
+    let obs = observe()
+    let msgs: Vec<ChatMsg> = Vec.new<ChatMsg>()
+    msgs.push(sys_msg(SYSTEM_PROMPT.clone()))
+    msgs.push(user_msg("Task: ${task}\n\nCurrent screen:\n${obs.text}"))
+    let step: u64 = 0u64
+    let max_steps: u64 = 10u64
+    let last_sig = ""
+    let repeats: u64 = 0u64
+    while step < max_steps {
+        step += 1u64
+        write_status("thinking", "step ${step}", task)
+        let resp = chat(msgs, tools_json(), 0.1)
+        if resp.choices.len() == 0u64 {
+            write_status("error", "llama-server is not responding", task)
+            line("(llm error — is llama-server healthy?)")
+            return
+        }
+        let msg = resp.choices[0u64].message
+        let calls: Vec<ToolCall> = (msg.tool_calls ?? []).clone()
+        if calls.len() == 0u64 {
+            let content = msg.content ?? ""
+            if content.len() > 0u64 { line("assistant: ${content}") }
+            write_status("error", "model did not call a tool", task)
+            line("(stopped: no tool call)")
+            return
+        }
+        msgs.push(assistant_calls(calls.clone()))
+        for tc in calls {
+            let tid = (tc.id ?? "call").clone()
+            let name = tc.function.name.clone()
+            let args = tc.function.arguments.clone()
+            let sig = "${name} ${args}"
+            if sig == last_sig {
+                repeats += 1u64
+            } else {
+                repeats = 0u64
+                last_sig = sig
+            }
+            if repeats >= 2u64 {
+                write_status("error", "stuck repeating ${name}", task)
+                line("step ${step}: ${name} ${args}  [repeated — stopping]")
+                line("(stopped: the same action was repeated 3 times)")
+                return
+            }
+            line("step ${step}: ${name} ${args}")
+            write_status("acting", "${name} ${args}", task)
+            let act = exec_tool(task, name, args, obs)
+            if act.done {
+                write_status("done", act.summary, task)
+                line("done: ${act.summary}")
+                return
+            }
+            let obs2 = observe()
+            obs = obs2
+            msgs.push(tool_msg(tid, "${act.message}\n\nCurrent screen:\n${obs.text}"))
+        }
+    }
+    write_status("error", "step limit reached", task)
+    line("(step limit ${max_steps} reached)")
+}

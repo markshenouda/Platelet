@@ -1,0 +1,32 @@
+namespace pilot
+
+// Shared UI/CLI status file: the CLI writes it, Platelet reads it every tick.
+
+pub const STATUS_PATH: str = "/tmp/pilot-status.json"
+
+@derive(std.Json)
+pub struct Status {
+    pub state: str
+    pub detail: str
+    pub task: str
+    pub cx: Option<f64>
+    pub cy: Option<f64>
+}
+
+pub fn write_status(state: str, detail: str, task: str) needs { Mac } {
+    let json = "{\"state\":\"${json_escape(state)}\",\"detail\":\"${json_escape(detail)}\",\"task\":\"${json_escape(task)}\"}"
+    let _ = write_file(STATUS_PATH, json)
+}
+
+/// Status update that also tells Platelet where the virtual cursor should point (screen points, top-left origin).
+pub fn write_status_at(state: str, detail: str, task: str, cx: f64, cy: f64) needs { Mac } {
+    let json = "{\"state\":\"${json_escape(state)}\",\"detail\":\"${json_escape(detail)}\",\"task\":\"${json_escape(task)}\",\"cx\":${cx.to_i64()},\"cy\":${cy.to_i64()}}"
+    let _ = write_file(STATUS_PATH, json)
+}
+
+pub fn read_status() -> Status needs { Mac } {
+    let empty = Status { state: "idle", detail: "", task: "", cx: Option<f64>.None, cy: Option<f64>.None }
+    let raw = read_file(STATUS_PATH)
+    if raw.len() == 0u64 { return empty }
+    std.json.decode<Status>(raw) ?? empty
+}

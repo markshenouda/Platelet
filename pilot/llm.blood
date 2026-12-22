@@ -1,0 +1,140 @@
+namespace pilot
+
+// OpenAI-compatible chat client for the local llama-server (Qwen3.5-2B).
+
+pub const LLM_URL: str = "http://127.0.0.1:8080/v1/chat/completions"
+pub const LLM_HEALTH: str = "http://127.0.0.1:8080/health"
+
+@derive(std.Json)
+pub struct FnCall {
+    pub name: str
+    pub arguments: str
+}
+
+@derive(std.Json)
+pub struct ToolCall {
+    pub id: Option<str>
+    pub function: FnCall
+}
+
+@derive(std.Json)
+pub struct RespMsg {
+    pub role: Option<str>
+    pub content: Option<str>
+    pub tool_calls: Option<Vec<ToolCall>>
+    pub reasoning_content: Option<str>
+}
+
+@derive(std.Json)
+pub struct Choice {
+    pub message: RespMsg
+    pub finish_reason: Option<str>
+}
+
+@derive(std.Json)
+pub struct ChatResp {
+    pub choices: Vec<Choice>
+}
+
+pub struct ChatMsg {
+    pub role: str
+    pub content: str
+    pub tool_calls: Vec<ToolCall>
+    pub tool_call_id: str
+}
+
+pub fn sys_msg(move content: str) -> ChatMsg {
+    ChatMsg { role: "system", content: content, tool_calls: [], tool_call_id: "" }
+}
+
+pub fn user_msg(move content: str) -> ChatMsg {
+    ChatMsg { role: "user", content: content, tool_calls: [], tool_call_id: "" }
+}
+
+pub fn assistant_msg(move content: str) -> ChatMsg {
+    ChatMsg { role: "assistant", content: content, tool_calls: [], tool_call_id: "" }
+}
+
+pub fn assistant_calls(move tool_calls: Vec<ToolCall>) -> ChatMsg {
+    ChatMsg { role: "assistant", content: "", tool_calls: tool_calls, tool_call_id: "" }
+}
+
+pub fn tool_msg(move id: str, move content: str) -> ChatMsg {
+    ChatMsg { role: "tool", content: content, tool_calls: [], tool_call_id: id }
+}
+
+/// Escape `s` for embedding inside a JSON string literal (bytes pass through; controls become spaces).
+pub fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34u8 {
+            b.push_str("\\\"")
+        } else if c == 92u8 {
+            b.push_str("\\\\")
+        } else if c == 10u8 {
+            b.push_str("\\n")
+        } else if c == 13u8 {
+            b.push_str("\\r")
+        } else if c == 9u8 {
+            b.push_str("\\t")
+        } else if c < 32u8 {
+            b.push_str(" ")
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+pub fn build_request(messages: Vec<ChatMsg>, tools_json: str, temp: f32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"qwen\",\"temperature\":${temp},\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[")
+    let first = true
+    for m in messages {
+        if !first { b.push_str(",") }
+        first = false
+        if m.role == "assistant" && m.tool_calls.len() > 0u64 {
+            b.push_str("{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[")
+            let f2 = true
+            for tc in m.tool_calls {
+                if !f2 { b.push_str(",") }
+                f2 = false
+                let tid = tc.id ?? ""
+                b.push_str("{\"id\":\"${json_escape(tid)}\",\"type\":\"function\",\"function\":{\"name\":\"${tc.function.name}\",\"arguments\":\"${json_escape(tc.function.arguments)}\"}}")
+            }
+            b.push_str("]}")
+        } else if m.role == "tool" {
+            b.push_str("{\"role\":\"tool\",\"tool_call_id\":\"${json_escape(m.tool_call_id)}\",\"content\":\"${json_escape(m.content)}\"}")
+        } else {
+            b.push_str("{\"role\":\"${m.role}\",\"content\":\"${json_escape(m.content)}\"}")
+        }
+    }
+    b.push_str("],\"tools\":${tools_json}}")
+    b.to_str() ?? ""
+}
+
+/// POST a chat completion request; returns an empty `ChatResp` on transport failure.
+pub fn chat(messages: Vec<ChatMsg>, tools_json: str, temp: f32) -> ChatResp needs { http.Client } {
+    let empty = ChatResp { choices: [] }
+    let body = build_request(messages, tools_json, temp)
+    let maybe: Option<str> = try {
+        let req = http.ClientRequest.post(LLM_URL).with_text_body(body)
+        let resp = http.Client.execute(req)?
+        Option<str>.Some { value: resp.text()? }
+    } catch { _ => Option<str>.None }
+    if maybe is .Some { value: txt } {
+        let parsed: ChatResp = std.json.decode<ChatResp>(txt) ?? empty
+        return parsed
+    }
+    empty
+}
+
+pub fn server_up() -> bool needs { http.Client } {
+    let ok: Option<str> = try {
+        let req = http.ClientRequest.get(LLM_HEALTH)
+        let resp = http.Client.execute(req)?
+        Option<str>.Some { value: resp.text()? }
+    } catch { _ => Option<str>.None }
+    if ok is .Some { value: t } { t.contains("ok") } else { false }
+}

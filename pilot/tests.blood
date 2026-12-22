@@ -1,0 +1,56 @@
+namespace pilot
+
+test "parse_combo maps shortcuts and modifiers" {
+    let (c1, f1) = parse_combo("cmd+shift+s")
+    assert (c1 == 1i32) && (f1 == 3i32)
+    let (c2, f2) = parse_combo("return")
+    assert (c2 == 36i32) && (f2 == 0i32)
+    let (c3, _f3) = parse_combo("opt+space")
+    assert (c3 == 49i32) && (_f3 == 4i32)
+    let (c4, _f4) = parse_combo("bogus")
+    assert c4 == -1i32
+}
+
+test "json_escape escapes quotes and newlines" {
+    assert json_escape("a\"b\nc") == "a\\\"b\\nc"
+}
+
+test "build_request includes tools, thinking off, and escaped content" {
+    let msgs: Vec<ChatMsg> = Vec.new<ChatMsg>()
+    msgs.push(sys_msg("be \"brief\""))
+    let body = build_request(msgs, "[]", 0.1f32)
+    assert body.contains("\"tools\":[]")
+    assert body.contains("be \\\"brief\\\"")
+    assert body.contains("\"enable_thinking\":false")
+}
+
+test "format_snapshot renders focused elements and hides noise roles" {
+    let nodes: Vec<AxNode> = Vec.new<AxNode>()
+    nodes.push(AxNode { i: 1, d: 0, r: "AXWindow", s: Option<str>.None, t: Option<str>.Some { value: "Untitled" }, desc: Option<str>.None, v: Option<str>.None, ph: Option<str>.None, fl: Option<str>.None, x: 10.0, y: 20.0, w: 300.0, h: 200.0 })
+    nodes.push(AxNode { i: 2, d: 1, r: "AXScrollBar", s: Option<str>.None, t: Option<str>.None, desc: Option<str>.None, v: Option<str>.Some { value: "0.5" }, ph: Option<str>.None, fl: Option<str>.None, x: 0.0, y: 0.0, w: 10.0, h: 10.0 })
+    nodes.push(AxNode { i: 3, d: 1, r: "AXTextArea", s: Option<str>.None, t: Option<str>.None, desc: Option<str>.None, v: Option<str>.Some { value: "hi" }, ph: Option<str>.None, fl: Option<str>.Some { value: "f" }, x: 10.0, y: 20.0, w: 300.0, h: 100.0 })
+    let snap = AxSnap { pid: 7, app: "TextEdit", nodes: nodes }
+    let txt = format_snapshot(snap, 10u64)
+    assert txt.contains("[1] Window \"Untitled\"")
+    assert txt.contains("[3] TextArea value=\"hi\" FOCUSED")
+    assert !txt.contains("ScrollBar")
+}
+
+test "route_task recognizes open website, open app, and web search" {
+    provide { Mac } {
+        let a = route_task("Open YouTube")
+        assert (a.kind == 1u8) && (a.arg == "https://youtube.com")
+        let b = route_task("open TextEdit please")
+        assert (b.kind == 2u8) && (b.arg == "TextEdit")
+        let c = route_task("Search the web for blood language")
+        assert (c.kind == 3u8) && (c.arg == "blood language")
+        let d = route_task("Replace all the text with hello")
+        assert d.kind == 0u8
+        assert site_url_for("example.com") == "https://example.com"
+    }
+}
+
+test "url_encode escapes query characters" {
+    assert url_encode("a b&c") == "a+b%26c"
+    assert url_encode("cats") == "cats"
+}

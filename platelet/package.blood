@@ -1,0 +1,19 @@
+Package {
+    name: "platelet"
+    version: "0.1.0"
+    entry: "platelet.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "pilot", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_mac_*"]
+        macos: Link {
+            c_sources: ["mac/shim.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "ApplicationServices", "CoreGraphics", "Foundation", "AVFoundation", "Carbon"]
+        }
+    } }
+}

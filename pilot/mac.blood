@@ -1,0 +1,418 @@
+namespace pilot
+
+// Thin Blood wrapper over the macOS control shim (mac/shim.m).
+
+pub extern service Mac {
+    fn ax_trusted() -> i32 = "blood_mac_ax_trusted"
+    fn ax_prompt() -> i32 = "blood_mac_ax_prompt"
+    fn screen_trusted() -> i32 = "blood_mac_screen_trusted"
+    fn screen_prompt() -> i32 = "blood_mac_screen_prompt"
+    fn front_pid() -> i32 = "blood_mac_front_pid"
+    fn app_name(pid: i32, out: [u8]) -> i64 = "blood_mac_app_name"
+    fn app_bundle(pid: i32, out: [u8]) -> i64 = "blood_mac_app_bundle"
+    fn activate_pid(pid: i32) -> i32 = "blood_mac_activate_pid"
+    fn launch_app(name: [u8]) -> i32 = "blood_mac_launch_app"
+    fn list_windows(out: [u8]) -> i64 = "blood_mac_list_windows"
+    fn ax_snapshot(pid: i32, max_depth: i32, max_nodes: i32, out: [u8]) -> i64 = "blood_mac_ax_snapshot"
+    fn ax_press(id: i32) -> i32 = "blood_mac_ax_press"
+    fn ax_action(id: i32, name: [u8]) -> i32 = "blood_mac_ax_action"
+    fn ax_set_value(id: i32, text: [u8]) -> i32 = "blood_mac_ax_set_value"
+    fn ax_focus(id: i32) -> i32 = "blood_mac_ax_focus"
+    fn key(keycode: i32, flags: i32) -> i32 = "blood_mac_key"
+    fn move_mouse(x: f64, y: f64) -> i32 = "blood_mac_move"
+    fn click(x: f64, y: f64, button: i32, count: i32, flags: i32) -> i32 = "blood_mac_click"
+    fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> i32 = "blood_mac_drag"
+    fn scroll(dx: i32, dy: i32) -> i32 = "blood_mac_scroll"
+    fn type_text(utf8: [u8]) -> i32 = "blood_mac_type"
+    fn capture_region(x: f64, y: f64, w: f64, h: f64, path: [u8]) -> i32 = "blood_mac_capture_region"
+    fn mic_trusted() -> i32 = "blood_mac_mic_trusted"
+    fn mic_prompt() -> i32 = "blood_mac_mic_prompt"
+    fn record_start() -> i32 = "blood_mac_record_start"
+    fn record_stop() -> i32 = "blood_mac_record_stop"
+    fn record_samples() -> i64 = "blood_mac_record_samples"
+    fn record_save(path: [u8]) -> i32 = "blood_mac_record_save"
+    fn clipboard_read(out: [u8]) -> i64 = "blood_mac_clipboard_read"
+    fn clipboard_write(text: [u8]) -> i32 = "blood_mac_clipboard_write"
+    fn read_file(path: [u8], out: [u8]) -> i64 = "blood_mac_read_file"
+    fn write_file(path: [u8], data: [u8]) -> i32 = "blood_mac_write_file"
+    fn spawn(prog: [u8], a1: [u8], a2: [u8]) -> i32 = "blood_mac_spawn"
+    fn hold_init() -> i32 = "blood_mac_hold_init"
+    fn hold_presses() -> i32 = "blood_mac_hold_presses"
+    fn hold_releases() -> i32 = "blood_mac_hold_releases"
+    fn key_down(keycode: i32, flags: i32) -> i32 = "blood_mac_key_down"
+    fn key_up(keycode: i32, flags: i32) -> i32 = "blood_mac_key_up"
+    fn open_url(url: [u8]) -> i32 = "blood_mac_open_url"
+    fn app_exists(name: [u8]) -> i32 = "blood_mac_app_exists"
+    fn mouse_x() -> f64 = "blood_mac_mouse_x"
+    fn mouse_y() -> f64 = "blood_mac_mouse_y"
+}
+
+pub const BUF_CAP: u64 = 131072u64
+
+fn out_buf() -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(BUF_CAP + 1u64)
+    for _ in 0..(BUF_CAP + 1u64) { buf.push_byte(0u8) }
+    buf
+}
+
+pub fn ax_trusted() -> bool needs { Mac } { Mac.ax_trusted() == 1i32 }
+pub fn ax_prompt() -> bool needs { Mac } { Mac.ax_prompt() == 1i32 }
+pub fn screen_trusted() -> bool needs { Mac } { Mac.screen_trusted() == 1i32 }
+pub fn screen_prompt() -> bool needs { Mac } { Mac.screen_prompt() == 1i32 }
+pub fn front_pid() -> i32 needs { Mac } { Mac.front_pid() }
+
+pub fn app_name(pid: i32) -> str needs { Mac } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n = Mac.app_name(pid, buf)
+    if n <= 0i64 || n >= 256i64 { return "" }
+    let slice: [u8] = buf[0..n.to_u64()]
+    return std.text.from_utf8_slice(slice) ?? ""
+}
+
+pub fn app_bundle(pid: i32) -> str needs { Mac } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n = Mac.app_bundle(pid, buf)
+    if n <= 0i64 || n >= 256i64 { return "" }
+    let slice: [u8] = buf[0..n.to_u64()]
+    return std.text.from_utf8_slice(slice) ?? ""
+}
+
+pub fn activate_pid(pid: i32) -> bool needs { Mac } { Mac.activate_pid(pid) == 1i32 }
+
+pub fn launch_app(name: str) -> i32 needs { Mac } {
+    let b = std.bytes.of_str(name)
+    Mac.launch_app(b.view_of())
+}
+
+/// JSON array of on-screen normal-layer windows (front to back).
+pub fn list_windows() -> str needs { Mac } {
+    let buf = out_buf()
+    let n = Mac.list_windows(buf.slice_mut(0u64, BUF_CAP))
+    if n < 0i64 || n > BUF_CAP.to_i64() { return "[]" }
+    let slice: [u8] = buf[0..n.to_u64()]
+    return std.text.from_utf8_slice(slice) ?? "[]"
+}
+
+/// JSON accessibility snapshot of `pid`: {pid, app, nodes:[{i,d,r,t,desc,v,x,y,w,h,fl}]}.
+pub fn ax_snapshot(pid: i32, max_depth: i32, max_nodes: i32) -> str needs { Mac } {
+    let buf = out_buf()
+    let n = Mac.ax_snapshot(pid, max_depth, max_nodes, buf.slice_mut(0u64, BUF_CAP))
+    if n < 0i64 || n > BUF_CAP.to_i64() { return "{}" }
+    let slice: [u8] = buf[0..n.to_u64()]
+    return std.text.from_utf8_slice(slice) ?? "{}"
+}
+
+pub fn ax_press(id: i32) -> i32 needs { Mac } { Mac.ax_press(id) }
+pub fn ax_action(id: i32, name: str) -> i32 needs { Mac } {
+    let b = std.bytes.of_str(name)
+    Mac.ax_action(id, b.view_of())
+}
+pub fn ax_set_value(id: i32, text: str) -> i32 needs { Mac } {
+    let b = std.bytes.of_str(text)
+    Mac.ax_set_value(id, b.view_of())
+}
+pub fn ax_focus(id: i32) -> i32 needs { Mac } { Mac.ax_focus(id) }
+pub fn key(keycode: i32, flags: i32) -> i32 needs { Mac } { Mac.key(keycode, flags) }
+pub fn move_mouse(x: f64, y: f64) -> i32 needs { Mac } { Mac.move_mouse(x, y) }
+pub fn click(x: f64, y: f64, button: i32, count: i32, flags: i32) -> i32 needs { Mac } { Mac.click(x, y, button, count, flags) }
+pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> i32 needs { Mac } { Mac.drag(x1, y1, x2, y2) }
+pub fn scroll(dx: i32, dy: i32) -> i32 needs { Mac } { Mac.scroll(dx, dy) }
+pub fn type_text(text: str) -> i32 needs { Mac } {
+    let b = std.bytes.of_str(text)
+    Mac.type_text(b.view_of())
+}
+pub fn capture_region(x: f64, y: f64, w: f64, h: f64, path: str) -> i32 needs { Mac } {
+    let b = std.bytes.of_str(path)
+    Mac.capture_region(x, y, w, h, b.view_of())
+}
+pub fn mic_trusted() -> bool needs { Mac } { Mac.mic_trusted() == 1i32 }
+pub fn mic_prompt() -> bool needs { Mac } { Mac.mic_prompt() == 1i32 }
+pub fn record_start() -> bool needs { Mac } { Mac.record_start() == 0i32 }
+pub fn record_stop() -> bool needs { Mac } { Mac.record_stop() == 0i32 }
+pub fn record_samples() -> i64 needs { Mac } { Mac.record_samples() }
+pub fn record_save(path: str) -> bool needs { Mac } {
+    let b = std.bytes.of_str(path)
+    Mac.record_save(b.view_of()) == 0i32
+}
+pub fn clipboard_read() -> str needs { Mac } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = Mac.clipboard_read(buf)
+    if n <= 0i64 || n >= 4096i64 { return "" }
+    let slice: [u8] = buf[0..n.to_u64()]
+    return std.text.from_utf8_slice(slice) ?? ""
+}
+pub fn clipboard_write(text: str) -> bool needs { Mac } {
+    let b = std.bytes.of_str(text)
+    Mac.clipboard_write(b.view_of()) == 0i32
+}
+
+// ── Typed views over the shim's JSON ────────────────────────────────
+
+@derive(std.Json)
+pub struct WinInfo {
+    pub pid: i32
+    pub win: i32
+    pub app: str
+    pub title: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(std.Json)
+pub struct AxNode {
+    pub i: i32
+    pub d: i32
+    pub r: str
+    pub s: Option<str>
+    pub t: Option<str>
+    pub desc: Option<str>
+    pub v: Option<str>
+    pub ph: Option<str>
+    pub fl: Option<str>
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(std.Json)
+pub struct AxSnap {
+    pub pid: i32
+    pub app: str
+    pub nodes: Vec<AxNode>
+}
+
+pub fn windows() -> Vec<WinInfo> needs { Mac } {
+    let raw = list_windows()
+    let v: Vec<WinInfo> = std.json.decode<Vec<WinInfo>>(raw) ?? []
+    v
+}
+
+pub fn snapshot(pid: i32, max_depth: i32, max_nodes: i32) -> AxSnap needs { Mac } {
+    let raw = ax_snapshot(pid, max_depth, max_nodes)
+    let empty: AxSnap = AxSnap { pid: pid, app: "", nodes: [] }
+    let s: AxSnap = std.json.decode<AxSnap>(raw) ?? empty
+    s
+}
+
+/// Shorten "AXButton" → "Button".
+pub fn short_role(r: str) -> str {
+    if r.starts_with("AX") && r.len() > 2u64 {
+        r[2u64..r.len()].clone()
+    } else {
+        r.clone()
+    }
+}
+
+fn is_noise_role(r: str) -> bool {
+    r == "AXGroup" || r == "AXScrollArea" || r == "AXSplitGroup" || r == "AXLayoutArea" || r == "AXGenericElement" || r == "AXUnknown" || r == "AXImage" || r == "AXRow" || r == "AXCell" || r == "AXRuler" || r == "AXRulerMarker" || r == "AXScrollBar" || r == "AXSplitter" || r == "AXColumn"
+}
+
+/// Human/LLM-readable outline of a snapshot, one line per meaningful element.
+pub fn format_snapshot(snap: AxSnap, max_lines: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("app: ${snap.app} (pid ${snap.pid})\n")
+    let mut_lines: u64 = 0u64
+    let mut_shown: u64 = 0u64
+    for n in snap.nodes {
+        if is_noise_role(n.r) { continue }
+        if mut_lines >= max_lines {
+            mut_lines += 1u64
+            continue
+        }
+        let ln = std.bytes.Bytes.new()
+        for _ in 0..n.d.to_u64() { ln.push_str("  ") }
+        ln.push_str("[${n.i}] ${short_role(n.r)}")
+        if n.t is .Some { value: tv } { ln.push_str(" \"${tv}\"") }
+        if n.v is .Some { value: vv } {
+            if vv.len() > 0u64 { ln.push_str(" value=\"${vv}\"") }
+        }
+        if n.desc is .Some { value: dv } { ln.push_str(" desc=\"${dv}\"") }
+        if n.ph is .Some { value: pv } { ln.push_str(" placeholder=\"${pv}\"") }
+        let fl = n.fl ?? ""
+        if fl.contains("f") { ln.push_str(" FOCUSED") }
+        if fl.contains("e") { ln.push_str(" enabled") }
+        ln.push_str(" @(${n.x.to_i64()},${n.y.to_i64()} ${n.w.to_i64()}x${n.h.to_i64()})")
+        ln.push_str("\n")
+        out.push_str(ln.to_str() ?? "")
+        mut_lines += 1u64
+        mut_shown += 1u64
+    }
+    if mut_lines > max_lines {
+        out.push_str("… (${mut_lines - max_lines} more elements hidden)\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// One-line summary of on-screen windows, front to back.
+pub fn format_windows(ws: Vec<WinInfo>, max: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    for w in ws {
+        if i >= max { break }
+        out.push_str("- ${w.app} \"${w.title}\" (pid ${w.pid}) @(${w.x.to_i64()},${w.y.to_i64()} ${w.w.to_i64()}x${w.h.to_i64()})\n")
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// ── Key names → macOS virtual keycodes ──────────────────────────────
+
+fn keycode_for(name: str) -> i32 {
+    match name {
+        "a" => 0i32
+        "s" => 1i32
+        "d" => 2i32
+        "f" => 3i32
+        "h" => 4i32
+        "g" => 5i32
+        "z" => 6i32
+        "x" => 7i32
+        "c" => 8i32
+        "v" => 9i32
+        "b" => 11i32
+        "q" => 12i32
+        "w" => 13i32
+        "e" => 14i32
+        "r" => 15i32
+        "y" => 16i32
+        "t" => 17i32
+        "1" => 18i32
+        "2" => 19i32
+        "3" => 20i32
+        "4" => 21i32
+        "6" => 22i32
+        "5" => 23i32
+        "=" => 24i32
+        "9" => 25i32
+        "7" => 26i32
+        "-" => 27i32
+        "8" => 28i32
+        "0" => 29i32
+        "]" => 30i32
+        "o" => 31i32
+        "u" => 32i32
+        "[" => 33i32
+        "i" => 34i32
+        "p" => 35i32
+        "return" => 36i32
+        "enter" => 36i32
+        "l" => 37i32
+        "j" => 38i32
+        "'" => 39i32
+        "k" => 40i32
+        ";" => 41i32
+        "\\" => 42i32
+        "," => 43i32
+        "/" => 44i32
+        "n" => 45i32
+        "m" => 46i32
+        "." => 47i32
+        "tab" => 48i32
+        "space" => 49i32
+        "`" => 50i32
+        "delete" => 51i32
+        "backspace" => 51i32
+        "escape" => 53i32
+        "esc" => 53i32
+        "f1" => 122i32
+        "f2" => 120i32
+        "f3" => 99i32
+        "f4" => 118i32
+        "f5" => 96i32
+        "f6" => 97i32
+        "f7" => 98i32
+        "f8" => 100i32
+        "f9" => 101i32
+        "f10" => 109i32
+        "f11" => 103i32
+        "f12" => 111i32
+        "home" => 115i32
+        "end" => 119i32
+        "pageup" => 116i32
+        "pagedown" => 121i32
+        "forwarddelete" => 117i32
+        "left" => 123i32
+        "right" => 124i32
+        "down" => 125i32
+        "up" => 126i32
+        _ => -1i32
+    }
+}
+
+/// Parse a combo like "cmd+shift+s" or "return" into (keycode, flags). Flags: 1 cmd, 2 shift, 4 alt, 8 ctrl.
+pub fn parse_combo(combo: str) -> (i32, i32) {
+    let parts = combo.trim().split("+")
+    let flags: i32 = 0i32
+    let code: i32 = -1i32
+    for p in parts {
+        let t = p.trim()
+        if t.len() == 0u64 { continue }
+        let lc = std.text.ascii_lower_str(t)
+        match lc {
+            "cmd" => { flags = flags | 1i32 }
+            "command" => { flags = flags | 1i32 }
+            "meta" => { flags = flags | 1i32 }
+            "shift" => { flags = flags | 2i32 }
+            "alt" => { flags = flags | 4i32 }
+            "opt" => { flags = flags | 4i32 }
+            "option" => { flags = flags | 4i32 }
+            "ctrl" => { flags = flags | 8i32 }
+            "control" => { flags = flags | 8i32 }
+            _ => {
+                let c = keycode_for(lc)
+                if c >= 0i32 { code = c }
+            }
+        }
+    }
+    (code, flags)
+}
+
+// ── Files, processes, status ────────────────────────────────────────
+
+pub fn write_file(path: str, text: str) -> bool needs { Mac } {
+    let p = std.bytes.of_str(path)
+    let d = std.bytes.of_str(text)
+    Mac.write_file(p.view_of(), d.view_of()) == 0i32
+}
+
+pub fn read_file(path: str) -> str needs { Mac } {
+    let p = std.bytes.of_str(path)
+    let buf = out_buf()
+    let n = Mac.read_file(p.view_of(), buf.slice_mut(0u64, BUF_CAP))
+    if n < 0i64 || n > BUF_CAP.to_i64() { return "" }
+    let slice: [u8] = buf[0..n.to_u64()]
+    std.text.from_utf8_slice(slice) ?? ""
+}
+
+pub fn spawn(prog: str, a1: str, a2: str) -> i32 needs { Mac } {
+    let p = std.bytes.of_str(prog)
+    let b1 = std.bytes.of_str(a1)
+    let b2 = std.bytes.of_str(a2)
+    Mac.spawn(p.view_of(), b1.view_of(), b2.view_of())
+}
+
+
+pub fn hold_init() -> bool needs { Mac } { Mac.hold_init() == 1i32 }
+pub fn hold_presses() -> i32 needs { Mac } { Mac.hold_presses() }
+pub fn hold_releases() -> i32 needs { Mac } { Mac.hold_releases() }
+pub fn key_down(keycode: i32, flags: i32) -> i32 needs { Mac } { Mac.key_down(keycode, flags) }
+pub fn key_up(keycode: i32, flags: i32) -> i32 needs { Mac } { Mac.key_up(keycode, flags) }
+
+
+pub fn open_url(url: str) -> bool needs { Mac } {
+    let b = std.bytes.of_str(url)
+    Mac.open_url(b.view_of()) == 1i32
+}
+
+
+pub fn app_exists(name: str) -> bool needs { Mac } {
+    let b = std.bytes.of_str(name)
+    Mac.app_exists(b.view_of()) == 1i32
+}
+
+
+pub fn mouse_x() -> f64 needs { Mac } { Mac.mouse_x() }
+pub fn mouse_y() -> f64 needs { Mac } { Mac.mouse_y() }

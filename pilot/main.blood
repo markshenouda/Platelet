@@ -1,0 +1,309 @@
+namespace pilot
+
+fn out(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => () }
+}
+
+fn line(s: str) needs { std.sys.Stdio } {
+    out("${s}\n")
+}
+
+fn arg(args: Vec<str>, i: u64) -> str {
+    if args.len() > i { args[i].clone() } else { "" }
+}
+
+fn rest(args: Vec<str>, from: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    for a in args {
+        if i >= from {
+            if i > from { b.push_str(" ") }
+            b.push_str(a)
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+fn i64_arg(args: Vec<str>, i: u64, fb: i64) -> i64 {
+    let s = arg(args, i)
+    if s.len() == 0u64 { return fb }
+    std.num.parse_i64(s) ?? fb
+}
+
+fn f64_arg(args: Vec<str>, i: u64, fb: f64) -> f64 {
+    let s = arg(args, i)
+    if s.len() == 0u64 { return fb }
+    std.num.parse_f64(s) ?? fb
+}
+
+fn doctor(args: Vec<str>) needs { Mac, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    line("pilot doctor")
+    if arg(args, 1u64) == "--prompt" {
+        let _ = ax_prompt()
+        let _ = mic_prompt()
+    }
+    let ax = ax_trusted()
+    let axs = if ax { "trusted" } else { "NOT trusted — run `pilot doctor --prompt` and allow in System Settings" }
+    line("  accessibility: ${axs}")
+    let scr = screen_trusted()
+    let scrs = if scr { "trusted" } else { "not granted" }
+    line("  screen recording: ${scrs}")
+    let mic = mic_trusted()
+    let mics = if mic { "trusted" } else { "not granted — run `pilot doctor --prompt`" }
+    line("  microphone: ${mics}")
+    let pid = front_pid()
+    line("  frontmost: ${app_name(pid)} (pid ${pid})")
+    let up = server_up()
+    let ups = if up { "up" } else { "DOWN — start llama-server on :8080" }
+    line("  llm (Qwen3.5-2B @ :8080): ${ups}")
+    line("  windows on screen: ${windows().len()}")
+}
+
+fn cmd_inspect() needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let pid = front_pid()
+    let snap = snapshot(pid, 8i32, 120i32)
+    line(format_snapshot(snap, 80u64))
+    line("windows:")
+    line(format_windows(windows(), 12u64))
+}
+
+fn cmd_tree(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let pid = if arg(args, 1u64).len() > 0u64 { i64_arg(args, 1u64, front_pid().to_i64()).to_i32() } else { front_pid() }
+    let depth = i64_arg(args, 2u64, 8i64).to_i32()
+    let nodes = i64_arg(args, 3u64, 120i64).to_i32()
+    let snap = snapshot(pid, depth, nodes)
+    line(format_snapshot(snap, 200u64))
+}
+
+fn cmd_click(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let x = f64_arg(args, 1u64, 0.0)
+    let y = f64_arg(args, 2u64, 0.0)
+    let button = i64_arg(args, 3u64, 0i64).to_i32()
+    let count = i64_arg(args, 4u64, 1i64).to_i32()
+    let _ = click(x, y, button, count, 0i32)
+    line("clicked (${x.to_i64()},${y.to_i64()}) button=${button} count=${count}")
+}
+
+fn cmd_click_id(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let id = i64_arg(args, 1u64, -1i64).to_i32()
+    let pid = front_pid()
+    let snap = snapshot(pid, 8i32, 160i32)
+    let r = ax_press(id)
+    if r == 0i32 {
+        line("pressed [${id}]")
+        return
+    }
+    // Fall back to clicking the element's center.
+    for n in snap.nodes {
+        if n.i == id {
+            let cx = n.x + n.w * 0.5
+            let cy = n.y + n.h * 0.5
+            let _ = click(cx, cy, 0i32, 1i32, 0i32)
+            line("ax press failed (${r}); clicked center (${cx.to_i64()},${cy.to_i64()})")
+            return
+        }
+    }
+    line("no element [${id}] in snapshot (ax press ${r})")
+}
+
+fn cmd_type(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let text = rest(args, 1u64)
+    let _ = type_text(text)
+    line("typed ${text.len()} chars")
+}
+
+fn cmd_key(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let combo = arg(args, 1u64)
+    let (code, flags) = parse_combo(combo)
+    if code < 0i32 {
+        line("unknown key: ${combo}")
+        return
+    }
+    let _ = key(code, flags)
+    line("key ${combo} (code ${code}, flags ${flags})")
+}
+
+fn cmd_scroll(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let dy = i64_arg(args, 1u64, 0i64).to_i32()
+    let dx = i64_arg(args, 2u64, 0i64).to_i32()
+    let _ = scroll(dx, dy)
+    line("scrolled dy=${dy} dx=${dx}")
+}
+
+fn cmd_launch(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let name = rest(args, 1u64)
+    let pid = launch_app(name)
+    line("launch ${name} -> pid ${pid}")
+}
+
+@derive(std.Json)
+struct SttResult { text: str }
+
+@derive(std.Json)
+struct SttOut { result: SttResult }
+
+fn transcribe_wav(wav: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("stt")
+    std.sys.arg(mut cmd, "transcribe")
+    std.sys.arg(mut cmd, wav)
+    std.sys.arg(mut cmd, "--backend")
+    std.sys.arg(mut cmd, "qwen3-asr-0.6b")
+    std.sys.arg(mut cmd, "--json")
+    let maybe: Option<str> = try {
+        let out = std.sys.Process.run(cmd)?
+        Option<str>.Some { value: out.stdout.clone() }
+    } catch { _ => Option<str>.None }
+    if maybe is .Some { value: txt } {
+        let empty = SttOut { result: SttResult { text: "" } }
+        let parsed: SttOut = std.json.decode<SttOut>(txt) ?? empty
+        return parsed.result.text
+    }
+    ""
+}
+
+fn record_to(wav: str, secs: i64) -> i64 needs { Mac, std.sys.Clock } {
+    if !mic_trusted() { return -1i64 }
+    if !record_start() { return -2i64 }
+    std.time.sleep(std.time.millis(secs * 1000i64))
+    let _ = record_stop()
+    let n = record_samples()
+    let ok = record_save(wav)
+    if ok { n } else { -3i64 }
+}
+
+fn cmd_voice(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let secs = i64_arg(args, 1u64, 4i64)
+    let wav = if arg(args, 2u64).len() > 0u64 { arg(args, 2u64) } else { "/private/var/folders/rw/cjg3s_8d38n4dm88sdk1xv5h0000gn/T/opencode/pilot-voice.wav".clone() }
+    line("recording ${secs}s...")
+    let n = record_to(wav, secs)
+    if n < 0i64 {
+        line("record failed (${n}) — microphone permission? run `pilot doctor --prompt`")
+        return
+    }
+    line("saved ${wav} (${n} samples)")
+}
+
+fn cmd_listen(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let secs = i64_arg(args, 1u64, 4i64)
+    let wav = "/private/var/folders/rw/cjg3s_8d38n4dm88sdk1xv5h0000gn/T/opencode/pilot-voice.wav".clone()
+    line("listening ${secs}s...")
+    let n = record_to(wav, secs)
+    if n < 0i64 {
+        line("record failed (${n}) — microphone permission? run `pilot doctor --prompt`")
+        return
+    }
+    line("transcribing ${n} samples...")
+    let text = transcribe_wav(wav)
+    line("you said: ${text}")
+}
+
+fn cmd_voice_run(args: Vec<str>) needs { Mac, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let wav = arg(args, 1u64)
+    if wav.len() == 0u64 {
+        line("usage: pilot voice-run <wav>")
+        return
+    }
+    write_status("thinking", "transcribing…", "")
+    let text = transcribe_wav(wav)
+    if text.len() == 0u64 {
+        write_status("error", "could not transcribe audio", "")
+        line("(empty transcript)")
+        return
+    }
+    line("heard: ${text}")
+    run_agent(text)
+}
+
+fn cmd_status() needs { Mac, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let st = read_status()
+    line("state=${st.state} detail=${st.detail} task=${st.task}")
+}
+
+fn cmd_ask(args: Vec<str>) needs { http.Client, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let prompt = rest(args, 1u64)
+    let msgs: Vec<ChatMsg> = [user_msg(prompt)]
+    let resp = chat(msgs, "[]", 0.3)
+    if resp.choices.len() == 0u64 {
+        line("(no response — is llama-server running on :8080?)")
+        return
+    }
+    let m = resp.choices[0u64].message
+    if m.reasoning_content is .Some { value: rc } { line("reasoning: ${rc}") }
+    line(m.content ?? "(empty)")
+}
+
+pub fn main() -> u8 {
+    let http_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { Mac, std.sys.Host, http.LiteralLookup, http.ClientFetch(http_cfg) } {
+        let args = std.os.args()
+        let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "doctor".clone() }
+        match cmd {
+            "doctor" => doctor(args)
+            "windows" => line(format_windows(windows(), 20u64))
+            "inspect" => cmd_inspect()
+            "raw" => line(ax_snapshot(front_pid(), 8i32, 150i32))
+            "set-value" => {
+                let id = i64_arg(args, 1u64, -1i64).to_i32()
+                let text = rest(args, 2u64)
+                let _ = snapshot(front_pid(), 8i32, 150i32)
+                let r = ax_set_value(id, text)
+                line("set_value -> ${r}")
+            }
+            "capture" => {
+                let x = f64_arg(args, 1u64, 0.0)
+                let y = f64_arg(args, 2u64, 0.0)
+                let w = f64_arg(args, 3u64, 100.0)
+                let h = f64_arg(args, 4u64, 100.0)
+                let path = arg(args, 5u64)
+                let r = capture_region(x, y, w, h, path)
+                line("capture -> ${r}")
+            }
+            "tree" => cmd_tree(args)
+            "click" => cmd_click(args)
+            "click-id" => cmd_click_id(args)
+            "type" => cmd_type(args)
+            "paste" => {
+                let text = rest(args, 1u64)
+                let ok = clipboard_write(text)
+                let _ = key(9i32, 1i32)
+                line("paste ${ok} (${text.len()} chars)")
+            }
+            "key" => cmd_key(args)
+            "key-down" => {
+                let (code, flags) = parse_combo(arg(args, 1u64))
+                let _ = key_down(code, flags)
+                line("key down ${arg(args, 1u64)}")
+            }
+            "key-up" => {
+                let (code, flags) = parse_combo(arg(args, 1u64))
+                let _ = key_up(code, flags)
+                line("key up ${arg(args, 1u64)}")
+            }
+            "scroll" => cmd_scroll(args)
+            "launch" => cmd_launch(args)
+            "mouse" => {
+                let x = f64_arg(args, 1u64, 0.0)
+                let y = f64_arg(args, 2u64, 0.0)
+                let _ = move_mouse(x, y)
+                line("mouse (${x.to_i64()},${y.to_i64()})")
+            }
+            "open-url" => {
+                let u = arg(args, 1u64)
+                let ok = open_url(u)
+                line("open_url ${u} -> ${ok}")
+            }
+            "ask" => cmd_ask(args)
+            "voice" => cmd_voice(args)
+            "listen" => cmd_listen(args)
+            "voice-run" => cmd_voice_run(args)
+            "status" => cmd_status()
+            "run" => {
+                let task = rest(args, 1u64)
+                run_agent(task)
+            }
+            _ => line("unknown command: ${cmd} (try: doctor, windows, inspect, tree, click, click-id, type, key, scroll, launch, ask, run)")
+        }
+    }
+    0u8
+}

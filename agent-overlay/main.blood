@@ -1,0 +1,267 @@
+namespace overlay
+
+// Nova — a floating kawaii blob pinned to the top-center of the screen, above every window.
+// Just the icon: a transparent, always-on-top 54×48 white blob with a pale-blue face, big
+// glossy eyes, pink blush and a tiny smile. It bobs gently and blinks now and then.
+// Click it and press Esc (or Cmd+Q) to quit.
+
+const BLOB_W: f32 = 54.0
+const BLOB_H: f32 = 48.0
+const CORNER_RADIUS: f32 = 18.0
+const TOP_GAP: f32 = 12.0
+const TICK_MS: i64 = 50i64
+const BOB_TICKS: u64 = 72u64
+const BOB_AMP: f32 = 1.6
+const BLINK_PERIOD: u64 = 64u64
+const BLINK_TICKS: u64 = 3u64
+
+@derive(Copy, Eq)
+enum Win { Agent }
+
+@derive(Copy)
+enum Msg {
+    Placed { handle: u64, x: f32, y: f32 }
+    Tick
+    Quit
+}
+
+@derive(Copy)
+struct State {
+    placed: bool = false
+    origin_x: f32 = 0.0
+    origin_y: f32 = 0.0
+    handle: u64 = 0
+    phase: u64 = 0
+}
+
+fn rgb(hex: u32, alpha: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(hex, alpha) }
+
+/// Origin (Cocoa screen points, bottom-left) that centers the blob horizontally near the top
+/// of `visible`, the display's usable frame below the menu bar.
+fn top_center_origin(visible: ui.Rect) -> ui.app.Point {
+    ui.app.Point {
+        x: visible.x + (visible.w - BLOB_W) * 0.5
+        y: visible.y + visible.h - BLOB_H - TOP_GAP
+    }
+}
+
+/// Vertical bob offset in points for animation `phase` (gentle sine, 0 at phase 0).
+fn bob_offset(phase: u64) -> f32 {
+    std.f32.sin(ui.motion.TAU * phase.to_f32() / BOB_TICKS.to_f32()) * BOB_AMP
+}
+
+/// Whether the blob's eyes are mid-blink at animation `phase` (eyes open at phase 0).
+fn blinking(phase: u64) -> bool {
+    (phase % BLINK_PERIOD) + BLINK_TICKS >= BLINK_PERIOD
+}
+
+/// A 2% native glass layer hides the opaque window backing and rounds the window's corners,
+/// so only the Metal-drawn blob shows over whatever is behind it.
+fn blob_glass() -> ui.GlassKnobs {
+    ui.GlassKnobs {
+        glass_opacity: 0.02
+        frost_opacity: 0.0
+        tint_alpha: 0.0
+        corner_radius: CORNER_RADIUS
+        tint_rgb: 0u32
+        style: ui.GlassStyle.Regular
+        appearance: ui.GlassAppearance.Dark
+    }
+}
+
+fn apply_glass(handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let one: [ui.GlassKnobs; 1] = [blob_glass()]
+    let _ = ui.WindowHost.set_glass(handle, one)
+}
+
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    match msg {
+        .Placed { handle, x, y } => {
+            s.placed = true
+            s.handle = handle
+            s.origin_x = x
+            s.origin_y = y
+            apply_glass(handle)
+        }
+        .Tick => s.phase = (s.phase + 1u64) % 100000u64
+        .Quit => cmds.quit()
+    }
+}
+
+/// Canvas-drawn face: big glossy navy eyes with white highlights, pink blush dots, and a tiny
+/// smile. While blinking, the eyes become happy curved lines and the highlights disappear.
+fn paint_face(mut c: ui.canvas.Ctx, phase: u64) {
+    let cx = BLOB_W * 0.5
+    let eye_y = 20.5
+    let eye_dx = 9.0
+    let navy = rgb(0x1E2B3A)
+    if blinking(phase) {
+        let lid = ui.canvas.StrokeStyle { width: 1.7, ink: navy, caps: ui.CAP_ROUND }
+        let lx = cx - eye_dx
+        let rx = cx + eye_dx
+        c.quad_bezier(ui.canvas.Pt.new(lx - 3.0, eye_y + 0.2), ui.canvas.Pt.new(lx, eye_y + 3.2), ui.canvas.Pt.new(lx + 3.0, eye_y + 0.2), lid)
+        c.quad_bezier(ui.canvas.Pt.new(rx - 3.0, eye_y + 0.2), ui.canvas.Pt.new(rx, eye_y + 3.2), ui.canvas.Pt.new(rx + 3.0, eye_y + 0.2), lid)
+    } else {
+        let eye_st = ui.canvas.StrokeStyle { width: 7.2, ink: navy, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(cx - eye_dx - 0.1, eye_y), ui.canvas.Pt.new(cx - eye_dx + 0.1, eye_y), eye_st)
+        c.line(ui.canvas.Pt.new(cx + eye_dx - 0.1, eye_y), ui.canvas.Pt.new(cx + eye_dx + 0.1, eye_y), eye_st)
+        let hi_st = ui.canvas.StrokeStyle { width: 2.0, ink: rgb(0xFFFFFF), caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(cx - eye_dx + 1.6, eye_y - 1.7), ui.canvas.Pt.new(cx - eye_dx + 1.8, eye_y - 1.7), hi_st)
+        c.line(ui.canvas.Pt.new(cx + eye_dx + 1.6, eye_y - 1.7), ui.canvas.Pt.new(cx + eye_dx + 1.8, eye_y - 1.7), hi_st)
+        let hi2_st = ui.canvas.StrokeStyle { width: 0.9, ink: rgb(0xFFFFFF, 0.65), caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(cx - eye_dx - 1.8, eye_y + 1.6), ui.canvas.Pt.new(cx - eye_dx - 1.6, eye_y + 1.6), hi2_st)
+        c.line(ui.canvas.Pt.new(cx + eye_dx - 1.8, eye_y + 1.6), ui.canvas.Pt.new(cx + eye_dx - 1.6, eye_y + 1.6), hi2_st)
+    }
+    let blush = ui.canvas.StrokeStyle { width: 6.2, ink: rgb(0xFF9DB8, 0.45), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(cx - 15.0, 29.6), ui.canvas.Pt.new(cx - 14.8, 29.6), blush)
+    c.line(ui.canvas.Pt.new(cx + 14.8, 29.6), ui.canvas.Pt.new(cx + 15.0, 29.6), blush)
+    let smile = ui.canvas.StrokeStyle { width: 1.6, ink: navy, caps: ui.CAP_ROUND }
+    c.quad_bezier(ui.canvas.Pt.new(cx - 4.0, 28.8), ui.canvas.Pt.new(cx, 32.8), ui.canvas.Pt.new(cx + 4.0, 28.8), smile)
+}
+
+fn draw_blob(mut v: ui.View<Msg>, phase: u64) {
+    let blob = v.style(ui.Style {
+        radius: CORNER_RADIUS
+        corners: .Squircle
+        gradient: .Some(ui.Gradient { from: rgb(0xFFFFFF), to: rgb(0xE8F1FA), vertical: true })
+        border_w: 1.0
+        border: .Some(rgb(0xB9D1E6, 0.8))
+        clip_children: true
+    })
+    let face = v.style(ui.Style {
+        radius: 12.0
+        corners: .Squircle
+        gradient: .Some(ui.Gradient { from: rgb(0xD8EAF8), to: rgb(0xEAF5FD), vertical: true })
+    })
+    v.stack("blob", ui.Box { w: .Fixed(BLOB_W), h: .Fixed(BLOB_H), align: .Center, justify: .Center, style: blob }) { mut v =>
+        v.col("face_slot", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.rect("face", ui.Box { w: .Fixed(40.0), h: .Fixed(30.0), style: face })
+        }
+        v.canvas("features", ui.Size { w: BLOB_W, h: BLOB_H }, |mut c, _| { paint_face(mut c, phase) })
+    }
+}
+
+fn draw(w: Win, s: State, mut v: ui.View<Msg>) {
+    match w {
+        .Agent => {
+            v.stack("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .Quit)
+                draw_blob(mut v, s.phase)
+            }
+        }
+    }
+}
+
+priv fn draw_agent(s: State, mut v: ui.View<Msg>) { draw(.Agent, s, mut v) }
+
+priv fn on_agent(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { ui.WindowHost } {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+// ── App shell ───────────────────────────────────────────────────────
+
+fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    let origin = if s.placed {
+        Option<ui.app.Point>.Some { value: ui.app.Point { x: s.origin_x, y: s.origin_y + bob_offset(s.phase) } }
+    } else {
+        Option<ui.app.Point>.None
+    }
+    sh.window_with(.Agent, "Nova", ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size { w: BLOB_W, h: BLOB_H }
+            origin
+            focus: ui.PanelFocus.NonActivating
+            close: ui.app.ClosePolicy.Hide
+            visible: s.placed
+        }
+        capacity: 128u64
+    })
+    sh.on_close(.Quit)
+    sh.every("tick", std.time.millis(TICK_MS), .Tick)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        let s = State {}
+        r.wake_now()
+        while r.next(mut s, shell, draw, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } }) {
+            if !s.placed && r.is_open(.Agent) {
+                let dm = Option<ui.DisplayMetrics>.None
+                let _ = r.with_window(.Agent, |mut sh| { dm = sh.window_display() })
+                if dm is .Some { value: m } {
+                    let p = top_center_origin(m.visible_rect())
+                    let h = r.window_handle(.Agent)
+                    let _ = r.send(mut s, .Agent, .Placed { handle: h, x: p.x, y: p.y }, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+                }
+            }
+        }
+        0u8
+    }
+}
+
+// ── Tests ───────────────────────────────────────────────────────────
+
+test "top-center origin centers horizontally just below the menu bar" {
+    let vis = ui.Rect.new(0.0, 0.0, 1470.0, 923.0)
+    let p = top_center_origin(vis)
+    assert p.x == (1470.0 - BLOB_W) * 0.5
+    assert p.y == 923.0 - BLOB_H - TOP_GAP
+    let off = top_center_origin(ui.Rect.new(100.0, 50.0, 1440.0, 900.0))
+    assert off.x == 100.0 + (1440.0 - BLOB_W) * 0.5
+    assert off.y == 50.0 + 900.0 - BLOB_H - TOP_GAP
+}
+
+test "blob bobs smoothly and blinks briefly once per period" {
+    let near = std.f32.abs(bob_offset(0u64)) < 0.001
+    assert near
+    assert std.f32.abs(bob_offset(BOB_TICKS / 4u64) - BOB_AMP) < 0.001
+    assert std.f32.abs(bob_offset(BOB_TICKS / 2u64)) < 0.001
+    assert std.f32.abs(bob_offset(BOB_TICKS * 3u64 / 4u64) + BOB_AMP) < 0.001
+    assert !blinking(0u64)
+    assert !blinking(BLINK_PERIOD - BLINK_TICKS - 1u64)
+    assert blinking(BLINK_PERIOD - BLINK_TICKS)
+    assert blinking(BLINK_PERIOD - 1u64)
+    assert !blinking(BLINK_PERIOD)
+    provide { ui.WindowHost } {
+        let s = State {}
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Tick, mut cmds)
+        assert s.phase == 1u64
+    }
+}
+
+test "escape quits from the blob scene" {
+    provide { ui.WindowHost } {
+        let s = State {}
+        let w = ui.Scene.open<Msg>(64, BLOB_W, BLOB_H)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_agent)
+        w.input_with(mut s, .Key { key: .Escape }, draw_agent, on_agent)
+        assert w.quit
+    }
+}
+
+test "headless runner opens a 54x48 floating panel, places it, and quits" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<Win, Msg>(.Scale1x)
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0u64)
+        let s = State {}
+        let cont = r.next(mut s, shell, draw, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+        assert cont && r.is_open(.Agent)
+        let info = r.window(.Agent)
+        assert info is .Some { value: a } && a.w == BLOB_W && a.h == BLOB_H
+        assert r.send(mut s, .Agent, .Placed { handle: 0u64, x: 708.0, y: 863.0 }, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+        r.wake_now()
+        assert r.next(mut s, shell, draw, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+        assert s.placed && s.origin_x == 708.0 && s.origin_y == 863.0
+        assert r.send(mut s, .Agent, .Quit, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+        r.wake_now()
+        assert !r.next(mut s, shell, draw, { mut st, move msg, mut cmds => { update(mut st, move msg, mut cmds) } })
+    }
+}
