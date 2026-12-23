@@ -1,0 +1,28 @@
+PLATELET   /   CAIRO TRIP
+Seven voice commands
+
+Record one voice memo. Read the lines as if you’re asking your Mac to do
+each task. Take a breath between commands. The times are just a guide.
+If you stumble, pause and repeat the line. I can sync each take separately.
+
+01     00:01.4
+Open TextEdit on my Mac.
+
+02     00:04.4
+Make a numbered list for my Cairo trip.
+The Giza Pyramids, the Egyptian Museum, and a sunset cruise on the Nile.
+
+03     00:13.7
+Open Wikipedia.
+
+04     00:16.0
+Type “Great Pyramid of Giza” and press Return.
+
+05     00:20.3
+Press Command F and type “height”.
+
+06     00:24.8
+Search for the Egyptian Museum in Cairo.
+
+07     00:29.4
+Search for sunset cruises on the Nile in Cairo.

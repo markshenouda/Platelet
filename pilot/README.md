@@ -1,83 +1,69 @@
-# pilot + platelet — a local computer-use agent in Blood
+# Pilot CLI
 
-A fully local macOS computer-use agent:
+Pilot is the command-line agent behind [Platelet](../README.md). Follow the [setup guide](../README.md#get-started) to build it, start the local server, and grant permissions. Run the examples below from the **repository root**. The overlay is optional.
 
-- **`pilot`** (CLI): reads the frontmost app's Accessibility tree, asks **Qwen3.5-2B** (Q8_0, local
-  `llama-server`) for one tool call at a time, and acts through macOS Accessibility + CGEvent.
-- **`platelet`** (UI, in `../platelet`): the floating kawaii blood-cell blob at top-center. **Hold ⌥Space** to talk and
-  release to run: it records while held, transcribes with **Qwen3-ASR-0.6B** (MLX) on release,
-  runs `pilot voice-run`, and shows progress in a speech bubble under the blob. While the agent
-  acts, a soft virtual cursor glides to each click target (rippling on the click) and the blob's
-  eyes follow it — otherwise the eyes follow your real mouse pointer.
-
-Everything except the model runtimes (llama.cpp / mlx-stt) is Blood.
-
-## Prerequisites
+## Check the connection
 
 ```sh
-brew install llama.cpp                      # llama-server
-uv tool install git+https://github.com/nachoal/mlx-stt && stt setup --download-models core
+./pilot/pilot doctor
+./pilot/pilot ask "What is the keyboard shortcut for Find on a Mac?"
 ```
 
-Models (in `pilot/models/`): `Qwen3.5-2B-Q8_0.gguf` + `mmproj-F16.gguf` from
-`unsloth/Qwen3.5-2B-GGUF`.
+`ask` sends a prompt to the local model with no desktop tools. `run` **acts on your Mac**. For example, these commands open an app and run a Google search in your default browser.
 
 ```sh
-# LLM server (OpenAI-compatible, tool calling on)
-llama-server -m models/Qwen3.5-2B-Q8_0.gguf --mmproj models/mmproj-F16.gguf \
-  --host 127.0.0.1 --port 8080 --jinja -c 32768 -fa on -ngl 99 --temp 0.1
+./pilot/pilot run "Open TextEdit"
+./pilot/pilot run "Search for sunset cruises on the Nile in Cairo"
 ```
 
-Permissions: Accessibility, Screen Recording and Microphone for the terminal/app that launches
-`pilot` (`pilot doctor --prompt` asks; `pilot doctor` shows status).
+Pilot checks the server before routing a task. It handles recognized app names, sites, domains, and search phrases directly. Other requests go through the [agent loop](agent.blood).
 
-## Build & run
+## Inspect an app
+
+Running a command often puts Terminal in front. To inspect a different app, start the delay below and switch to the target window within three seconds.
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-cd pilot && blood check && blood test && blood build pilot.main -o ./pilot
-cd ../platelet && blood check && blood test && blood build platelet.main -o ./platelet
+sleep 3 && ./pilot/pilot inspect
 ```
+
+The output includes the active app’s Accessibility tree and a window list. Element IDs belong to a single snapshot. Check them again after a page loads or the interface changes.
+
+## Test speech recognition
+
+Supply an explicit output path for `voice`. The current defaults for `voice` and `listen` point to a machine-specific temporary directory.
 
 ```sh
-./pilot doctor
-./pilot inspect                    # frontmost app AX outline + windows
-./pilot run "Replace all text in the TextEdit document with: hello world"
-./pilot voice-run /tmp/pilot-voice.wav   # transcribe → run agent
-./platelet &                       # blob + bubble; ⌥Space push-to-talk; pkill platelet to quit
+recording_dir=$(mktemp -d)
+./pilot/pilot voice 4 "$recording_dir/command.wav"
+stt transcribe "$recording_dir/command.wav" --backend qwen3-asr-0.6b
 ```
 
-CLI actions: `windows`, `tree [pid] [depth] [nodes]`, `click x y [button] [count]`,
-`click-id id`, `set-value id text`, `type text`, `key combo`, `scroll dy [dx]`, `launch app`,
-`capture x y w h path`, `voice [secs]`, `listen [secs]`, `ask prompt`, `status`.
+That records four seconds and prints the transcript. To **execute** the spoken task, run `./pilot/pilot voice-run "$recording_dir/command.wav"`. The recording remains in the temporary directory.
 
-## How it works
+## Command reference
 
-| File | Role |
-|---|---|
-| `mac/shim.m` | ObjC shim (C ABI): AX snapshot/actions, CGEvent input, window list, app launch, mic recording (`AVAudioEngine` → 16 kHz WAV), clipboard, file/spawn helpers |
-| `mac.blood` | FFI wrappers, JSON views (`AxSnap`/`AxNode`/`WinInfo`), snapshot formatter, keycode/combo parser |
-| `llm.blood` | OpenAI-compatible chat client over `pkg/http`, tool-call JSON build/parse |
-| `agent.blood` | System prompt, 8-tool schema, observe → think → act loop, stuck-loop guard, step budget |
-| `status.blood` | `/tmp/pilot-status.json` shared by CLI (writer) and Platelet (reader); `write_status_at` adds `cx`/`cy` so Platelet can place the virtual cursor |
-| `main.blood` | CLI entry (`pilot.main`) |
-| `../platelet/main.blood` | Platelet UI (`ui` + `ui.app`): biconcave blood-cell blob, bubble and virtual-cursor windows (NoKey, cursor ignores mouse), hold-⌥Space push-to-talk (Carbon hotkey press/release counts polled each tick), state expressions, eye tracking, cursor glide + click ripple |
+Append these arguments to `./pilot/pilot`. Commands that send input act on the current desktop immediately.
 
-Agent tools: `click(id)`, `click_xy(x,y)`, `set_value(id,text)`, `type_text(text)`, `key(combo)`,
-`scroll(direction,amount)`, `launch_app(name)`, `open_url(url)`, `done(summary)`.
+| Arguments | Effect |
+| --- | --- |
+| `doctor [--prompt]` | Check permissions, the active app, and model health. The flag requests Accessibility and Microphone access. |
+| `status` | Read the last task state shared with Platelet. |
+| `windows`, `inspect`, `raw` | List windows, inspect the active app, or print its raw Accessibility snapshot. |
+| `tree [pid] [depth] [nodes]` | Inspect a particular process, optionally limiting the traversal. |
+| `launch app`, `open-url url` | Activate an app or open a URL through macOS. |
+| `click x y [button] [count]`, `mouse x y` | Click or move the pointer. Coordinates are in screen points from the top left. |
+| `click-id id`, `set-value id text` | Press an accessible control or set its value. |
+| `type text`, `paste text` | Paste into the focused field. Only `type` attempts to restore previous plain text. Both can replace other clipboard formats. |
+| `key combo`, `key-down combo`, `key-up combo` | Send a shortcut such as `cmd+f`, or send its press and release separately. |
+| `scroll dy [dx]` | Scroll by a number of lines. Positive `dy` scrolls down. |
+| `capture x y w h path` | Save a screen region as a PNG. Requires Screen Recording access. |
+| `voice [seconds] [path]`, `listen [seconds]` | Record a WAV, or record and transcribe. Both default to four seconds. |
+| `ask prompt`, `run task`, `voice-run path` | Ask the local model, execute a typed task, or transcribe and execute a WAV. |
 
-Order-following safeguards:
-- Simple commands are routed deterministically before the LLM: `open <app>` → `launch_app`,
-  `open <website|domain>` → `open_url` (known sites map, e.g. YouTube → https://youtube.com),
-  `search [the web] for <query>` → Google search URL. No model call needed.
-- In the LLM loop, `launch_app` is guarded: website names and browser launches for a website
-  task are converted into `open_url`, and errors tell the model not to repeat the same call.
-- The system prompt states apps vs websites, cmd shortcuts, error handling, and when to call `done`.
+## Implementation
 
-Notes:
-- `type_text` uses clipboard + Cmd+V and restores the previous clipboard (Unicode key events were
-  unreliable in TextEdit).
-- Platelet windows use `PanelFocus.NoKey` so showing the bubble never steals keyboard focus from the
-  app being controlled.
-- Platelet is built from the workspace (`../workspace.blood` has members `pilot`, `platelet`); the shim is
-  duplicated at `platelet/mac/shim.m` because FFI C sources are per-package.
+[main.blood](main.blood) dispatches commands. [mac.blood](mac.blood) formats snapshots and parses shortcuts. [llm.blood](llm.blood) builds OpenAI-compatible requests for the local server.
+
+The model can request `click`, `click_xy`, `set_value`, `type_text`, `key`, `scroll`, `launch_app`, `open_url`, or `done`. [status.blood](status.blood) writes progress and click coordinates to `/tmp/pilot-status.json` for the [overlay](../platelet/main.blood).
+
+Blood links native sources per package. Keep [Pilot’s Objective-C bridge](mac/shim.m) and [Platelet’s copy](../platelet/mac/shim.m) in sync.
