@@ -4,6 +4,8 @@
 
 Platelet is a macOS agent built in [Blood](https://github.com/anomalyco/blood). It can type, click, press shortcuts, and search the web. **Speech recognition and action planning run locally** on your Mac. No API key is required.
 
+**The entire app is under 4 MB**, excluding AI models and runtimes. The Platelet and Pilot binaries total 3.55 MB on Apple silicon.
+
 [Get started](#get-started) · [Try it](#try-it) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting) · [Pilot CLI](pilot/README.md)
 
 ![Platelet opens TextEdit and writes a numbered Cairo trip list with the Giza Pyramids, the Egyptian Museum, and a sunset cruise on the Nile.](docs/platelet-cairo.webp)
